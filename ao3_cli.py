@@ -39,6 +39,7 @@ from ao3_scraper import (
 )
 from ao3_store import (
     DOWNLOAD_FORMATS,
+    HISTORY_MODES,
     Archive,
     import_legacy,
     parse_duration,
@@ -94,6 +95,19 @@ def build_config(args: argparse.Namespace, archive: Archive | None = None) -> Co
     delay = args.delay if args.delay is not None else env_float("DELAY", 1.5)
     max_pages = args.max_pages if args.max_pages else env_int("MAX_PAGES", 200)
     max_downloads = args.max_downloads if args.max_downloads else env_int("MAX_DOWNLOADS", 0)
+    history_mode_env = env("HISTORY_MODE", "metadata").lower()
+    history_mode = (
+        args.history_mode
+        if getattr(args, "history_mode", None) in HISTORY_MODES
+        else (history_mode_env if history_mode_env in HISTORY_MODES else "metadata")
+    )
+    history_max_pages = (
+        args.history_max_pages
+        if getattr(args, "history_max_pages", 0)
+        else env_int("HISTORY_MAX_PAGES", 200)
+    )
+    sync_history = bool(getattr(args, "sync_history", False) or getattr(args, "history_only", False) or env_bool("SYNC_HISTORY", False))
+    history_only = bool(getattr(args, "history_only", False))
 
     return Config(
         bookmark_user=bookmark_user,
@@ -116,6 +130,11 @@ def build_config(args: argparse.Namespace, archive: Archive | None = None) -> Co
         prefer_ipv4=env_bool("PREFER_IPV4", True),
         formats=formats,
         refresh_content=args.refresh_content,
+        sync_history=sync_history,
+        history_mode=history_mode,
+        history_max_pages=max(1, history_max_pages),
+        history_stop_after_idle_pages=max(0, env_int("HISTORY_STOP_AFTER_IDLE_PAGES", 3)),
+        history_only=history_only,
     )
 
 
@@ -127,6 +146,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     ap.add_argument("--once", action="store_true", help="只跑一轮就退出")
     ap.add_argument("--dry-run", action="store_true", help="只读干跑报告，不修改本地文件与状态")
     ap.add_argument("--refresh-content", action="store_true", help="重新核对全文，包含更新时间相同的作品（SQLite 模式）")
+    ap.add_argument("--sync-history", action="store_true", help="连同备份 AO3 阅读历史（需要 AO3 登录，SQLite 模式）")
+    ap.add_argument("--history-mode", choices=HISTORY_MODES, help="阅读历史抓取方式：metadata=仅索引元数据，full=同步完整正文")
+    ap.add_argument("--history-only", action="store_true", help="仅扫描阅读历史，跳过书签扫描（SQLite 模式）")
+    ap.add_argument("--history-max-pages", type=int, default=0, help="阅读历史最多翻页数（0=取配置值）")
     ap.add_argument("--bookmark-user", help="要备份谁的书签（默认取 BOOKMARK_USER）")
     ap.add_argument("--user", help="登录账号（备份私有书签/受限作品时需要）")
     ap.add_argument("--password", help="登录密码")
@@ -156,6 +179,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     args = ap.parse_args(list(argv) if argv is not None else None)
     if args.refresh_content and args.legacy_files:
         ap.error("--refresh-content 仅适用于 SQLite 模式")
+    if (args.sync_history or args.history_only) and args.legacy_files:
+        ap.error("--sync-history / --history-only 仅适用于 SQLite 模式")
 
     out = Path(args.out or env("OUT_DIR", "./data")).expanduser().resolve()
     if args.healthcheck:
@@ -212,6 +237,17 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         elif archive.ao3_credentials_status()["configured"]:
             creds = archive.decrypted_ao3_credentials()
             cfg = replace(cfg, auth_mode=creds[0], user=creds[1], password=creds[2])
+        overrides: dict[str, object] = {}
+        if args.sync_history or args.history_only:
+            overrides["sync_history"] = True
+        if args.history_only:
+            overrides["history_only"] = True
+        if args.history_mode in HISTORY_MODES:
+            overrides["history_mode"] = args.history_mode
+        if args.history_max_pages:
+            overrides["history_max_pages"] = max(1, args.history_max_pages)
+        if overrides:
+            cfg = replace(cfg, **overrides)
     setup_logging(cfg, args.verbose)
     prefer_ipv4(cfg.prefer_ipv4)
 
@@ -220,6 +256,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     log.info("书签用户: %s", cfg.bookmark_user or "（等待网页初始化配置）")
     log.info("输出目录: %s", cfg.out_dir)
     log.info("附件格式: %s", ", ".join(cfg.formats) or "关闭")
+    if cfg.sync_history or cfg.history_only:
+        mode_desc = "仅索引元数据" if cfg.history_mode == "metadata" else "同步完整正文"
+        scope_desc = "仅扫描阅读历史" if cfg.history_only else "书签 + 阅读历史"
+        log.info("阅读历史: 已开启（%s / %s）", scope_desc, mode_desc)
     if not cfg.once and (archive is None or cfg.dry_run):
         log.info("计划: %s", schedule_label(settings_for_config(cfg)))
     log.info("=" * 62)
@@ -303,6 +343,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                 all_downloads_failed = (
                     stats["downloaded"] == 0
                     and stats["unchanged"] == 0
+                    and stats.get("history_indexed", 0) == 0
                     and stats["failed"] > 0
                 )
                 run_succeeded = page_ok and not stop.is_set() and not all_downloads_failed
@@ -316,9 +357,14 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                     if stats["skipped_errors"]
                     else ""
                 )
+                extra_hist = (
+                    f"，历史索引 {stats['history_indexed']}"
+                    if stats.get("history_indexed")
+                    else ""
+                )
                 log.info(
                     "本轮完成：新增 %d，更新 %d，未变 %d，跳过 %d%s，失败 %d，"
-                    "共下载 %d 篇 / %s（扫描 %d 页 / %d 条）",
+                    "共下载 %d 篇 / %s%s（扫描 %d 页 / %d 条）",
                     stats["new"],
                     stats["updated"],
                     stats["unchanged"],
@@ -327,6 +373,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                     stats["failed"],
                     stats["downloaded"],
                     human_size(stats["bytes"]),
+                    extra_hist,
                     stats["pages"],
                     stats["seen"],
                 )

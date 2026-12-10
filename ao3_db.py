@@ -27,6 +27,9 @@ ANCHOR_MODES = ("fixed", "after")
 UNIT_SECONDS = {"minute": 60, "hour": 3600, "day": 86400}
 WEEKDAY_LABELS = ("一", "二", "三", "四", "五", "六", "日")
 AO3_AUTH_MODES = ("public", "encrypted", "cookie")
+HISTORY_MODES = ("metadata", "full")
+WORK_SOURCES = ("bookmark", "history")
+NON_NOTIFY_EVENT_KINDS = ("file", "history")
 SETUP_TOKEN_FILE = ".setup_token"
 CREDENTIAL_KEY_FILE = ".credentials.key"
 SETUP_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -115,6 +118,15 @@ def work_files(record: dict[str, Any]) -> dict[str, str]:
     if not files and (name := record.get("file")):
         files[Path(name).suffix.lower().lstrip(".") or "html"] = name
     return files
+
+
+def work_sources(record: dict[str, Any]) -> list[str]:
+    raw = record.get("sources")
+    if isinstance(raw, (list, tuple)):
+        cleaned = list(dict.fromkeys(str(s) for s in raw if s in WORK_SOURCES))
+        if cleaned:
+            return cleaned
+    return ["bookmark"]
 
 
 def missing_attachments(record: dict[str, Any], configured: Iterable[str], available: Iterable[str]) -> set[str]:

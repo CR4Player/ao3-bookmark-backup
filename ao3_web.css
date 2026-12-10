@@ -2528,6 +2528,84 @@ input[type=search] {
   color: inherit;
 }
 
+.card-history {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 7px;
+  padding: 2px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--soft);
+  border: 1px solid var(--line-light);
+  color: var(--ink-secondary);
+  font-size: 0.78rem;
+  max-width: 100%;
+}
+
+:root[data-reader-density="cozy"] .card-history {
+  background: transparent;
+  border: 0;
+  padding: 6px 0 0;
+  border-top: 1px dashed var(--line);
+}
+
+.hist-label {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.hist-tag {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--paper-elevated);
+  border: 1px solid var(--line-light);
+  color: var(--ink-secondary);
+  font-size: 0.75rem;
+}
+
+.hist-tag.hist-later {
+  background: var(--red-light);
+  border-color: var(--red-border);
+  color: var(--red);
+  font-weight: 600;
+}
+
+.meta-only-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--muted);
+  font-size: 0.73rem;
+  font-weight: 600;
+}
+
+.history-settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.history-mode-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line-light);
+}
+
+.history-mode-wrap[hidden] {
+  display: none;
+}
+
+.history-mode-radios {
+  margin-top: 2px;
+}
+
 /* ==========================================================================
    作品卡片底部：变更摘要芯片 + 显式动作按钮
    ========================================================================== */
@@ -3705,6 +3783,7 @@ a.page-item:hover {
   .work-row { padding: 12px 14px; }
   .card-about { flex-direction: column; align-items: flex-start; gap: 6px; }
   .card-bookmark { max-width: 100%; }
+  .card-history { max-width: 100%; }
   .work-footer { flex-direction: column; align-items: flex-start; gap: 8px; }
   .work-actions { width: 100%; justify-content: flex-start; margin-left: 0; }
   .selectors { align-items: stretch; }

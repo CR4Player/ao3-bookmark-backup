@@ -260,6 +260,15 @@ document.addEventListener('DOMContentLoaded', () => {
     const monthDay = document.querySelector('#backup-month-day');
     const weekdayBoxes = Array.from(schedForm.querySelectorAll('input[name="weekdays"]'));
     const previewEl = document.querySelector('#backup-schedule-preview');
+    const syncHistoryCheck = document.querySelector('#backup-sync-history');
+    const historyOptions = document.querySelector('#backup-history-options');
+    if (syncHistoryCheck && historyOptions) {
+      const syncHistoryPanel = () => {
+        historyOptions.hidden = !syncHistoryCheck.checked;
+      };
+      syncHistoryCheck.addEventListener('change', syncHistoryPanel);
+      syncHistoryPanel();
+    }
 
     const unitSec = { minute: 60, hour: 3600, day: 86400 };
     const runAtTitles = {

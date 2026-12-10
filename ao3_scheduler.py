@@ -157,6 +157,8 @@ def run_scheduled_pass(
     status = ("interrupted" if stop.is_set() else "failed" if not ok else
               "partial" if stats["failed"] or stats["skipped_errors"] else "success")
     summary = f"检查 {stats['seen']} 条，成功归档 {stats['downloaded']} 篇，失败 {stats['failed']} 项"
+    if stats.get("history_indexed"):
+        summary += f"，历史索引 {stats['history_indexed']} 篇"
     if stats["skipped_errors"]:
         summary += f"，已达失败上限 {stats['skipped_errors']} 篇"
     archive.finish_backup(job_id, status, summary)

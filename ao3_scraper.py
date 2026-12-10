@@ -8,12 +8,13 @@ import logging
 import os
 import re
 import threading
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from ao3_content import paragraphs
 from ao3_diff import Export, TAG_FIELDS, WORK_FIELDS, metadata_changes, read_work_page
@@ -37,6 +38,7 @@ from ao3_legacy import (
 )
 from ao3_store import (
     BACKUP_LOG,
+    HISTORY_MODES,
     Archive,
     BackupSettings,
     compute_next_runs,
@@ -44,6 +46,7 @@ from ao3_store import (
     resolve_schedule,
     snapshot,
     work_files,
+    work_sources,
 )
 
 
@@ -108,6 +111,11 @@ class Config:
     formats: tuple[str, ...] = ("html",)
     refresh_content: bool = False
     auth_mode: str = ""
+    sync_history: bool = False
+    history_mode: str = "metadata"
+    history_max_pages: int = 200
+    history_stop_after_idle_pages: int = 3
+    history_only: bool = False
 
     @property
     def cookie_file(self) -> Path:
@@ -147,9 +155,14 @@ class Config:
 
 
 # --------------------------------------------------------------------------
-# 解析书签页
+# 解析书签页 & 阅读历史页
 # --------------------------------------------------------------------------
 BLURB_TAG = re.compile(r'<li\b[^>]*\bid="bookmark_(\d+)"[^>]*>', re.S)
+READING_BLURB_TAG = re.compile(
+    r'<li\b(?=(?:[^>]*\bclass=["\'][^"\']*\breading\b[^"\']*\bblurb\b))[^>]*>',
+    re.S,
+)
+WORK_ID_ATTR = re.compile(r'\bid=["\']work_(\d+)["\']')
 LIST_END = re.compile(
     r'<!--\s*/content\s*-->|<ol\b[^>]*\bclass="[^"]*\bpagination\b|<div\b[^>]*\bid="dynamic-bookmark',
     re.S,
@@ -165,9 +178,19 @@ TAG_LINK = re.compile(r'<a\b[^>]*\bclass="tag"[^>]*>(.*?)</a>', re.S)
 REL_LI = re.compile(
     r'<li\b[^>]*\bclass=["\'][^"\']*\brelationships\b[^"\']*["\'][^>]*>(.*?)</li>', re.S
 )
+CHAR_LI = re.compile(
+    r'<li\b[^>]*\bclass=["\'][^"\']*\bcharacters\b[^"\']*["\'][^>]*>(.*?)</li>', re.S
+)
+WARN_LI = re.compile(
+    r'<li\b[^>]*\bclass=["\'][^"\']*\bwarnings\b[^"\']*["\'][^>]*>(.*?)</li>', re.S
+)
 FREEFORM_LI = re.compile(
     r'<li\b[^>]*\bclass=["\'][^"\']*\bfreeforms\b[^"\']*["\'][^>]*>(.*?)</li>', re.S
 )
+REQ_TAGS_UL = re.compile(
+    r'<ul\b[^>]*\bclass=["\'][^"\']*\brequired-tags\b[^"\']*["\'][^>]*>(.*?)</ul>', re.S
+)
+LANG_DD = re.compile(r'<dd\b[^>]*\bclass=["\'][^"\']*\blanguage\b[^"\']*["\'][^>]*>(.*?)</dd>', re.S)
 WORDS_DD = re.compile(r'<dd class="words">(.*?)</dd>', re.S)
 CHAPTERS_DD = re.compile(r'<dd class="chapters">(.*?)</dd>', re.S)
 SUMMARY_BQ = re.compile(r'<blockquote class="userstuff summary">(.*?)</blockquote>', re.S)
@@ -176,6 +199,10 @@ DATETIME = re.compile(r'<p class="datetime">(.*?)</p>', re.S)
 USER_MOD = re.compile(r'<div class="(?:[^"]*\s)?user module group">', re.S)
 BM_TAGS_UL = re.compile(r'<ul class="meta tags commas">(.*?)</ul>', re.S)
 BM_NOTES_BQ = re.compile(r'<blockquote class="userstuff notes">(.*?)</blockquote>', re.S)
+VIEWED_HEADING = re.compile(
+    r'<h4\b[^>]*\bclass=["\'][^"\']*\bviewed\b[^"\']*["\'][^>]*>(.*?)</h4>', re.S
+)
+NAV_READINGS_USER = re.compile(r'href=["\']/users/([^/"\'?#]+)/readings["\']', re.I)
 PAGINATION_NEXT_LINK = re.compile(
     r'<li\b[^>]*\bclass=["\'][^"\']*\bnext\b[^"\']*["\'][^>]*>\s*<a\b|'
     r'<a\b[^>]*\bclass=["\'][^"\']*\bnext\b[^"\']*["\']|'
@@ -224,6 +251,167 @@ def _extract_tags(html_fragment: str) -> list[str]:
     return [t for raw in TAG_LINK.findall(html_fragment) if (t := strip_tags(raw))]
 
 
+def extract_logged_in_user(page: str) -> str:
+    m = NAV_READINGS_USER.search(page)
+    return unquote(m.group(1)).strip() if m else ""
+
+
+def _parse_required_tags(head: str) -> tuple[str, list[str]]:
+    rating = ""
+    categories: list[str] = []
+    m_req = REQ_TAGS_UL.search(head)
+    if not m_req:
+        return rating, categories
+    block = m_req.group(1)
+    for attrs in re.findall(r'<span\b([^>]*)>', block, re.S | re.I):
+        m_cls = re.search(r'\bclass=["\']([^"\']*)["\']', attrs, re.I)
+        m_title = re.search(r'\btitle=["\']([^"\']*)["\']', attrs, re.I)
+        if not (m_cls and m_title):
+            continue
+        classes = set(m_cls.group(1).split())
+        title_val = html_mod.unescape(m_title.group(1)).strip()
+        if not title_val:
+            continue
+        if "rating" in classes and not rating:
+            rating = title_val
+        elif "category" in classes and not categories:
+            for part in title_val.split(","):
+                item = part.strip()
+                if item and item.casefold() != "no category" and item not in categories:
+                    categories.append(item)
+    return rating, categories
+
+
+def _parse_work_head(head: str) -> dict[str, Any]:
+    work_date = ""
+    m = DATETIME.search(head)
+    if m:
+        work_date = strip_tags(m.group(1))
+
+    title = ""
+    author = ""
+    m_head = HEADING.search(head)
+    if m_head:
+        heading_html = m_head.group(1)
+        m_title = WORK_TITLE.search(heading_html) or ANY_TITLE.search(heading_html)
+        if m_title:
+            title = strip_tags(m_title.group(1))
+        authors = [a for raw in AUTHOR_LINK.findall(heading_html) if (a := strip_tags(raw))]
+        if authors:
+            author = ", ".join(authors)
+        elif "Anonymous" in strip_tags(heading_html):
+            author = "Anonymous"
+
+    fandoms: list[str] = []
+    m = FANDOMS_BLOCK.search(head)
+    if m:
+        fandoms = _extract_tags(m.group(1))
+
+    relationships: list[str] = []
+    for blk in REL_LI.findall(head):
+        relationships.extend(_extract_tags(blk))
+
+    characters: list[str] = []
+    for blk in CHAR_LI.findall(head):
+        characters.extend(_extract_tags(blk))
+
+    freeforms: list[str] = []
+    for blk in FREEFORM_LI.findall(head):
+        freeforms.extend(_extract_tags(blk))
+
+    warnings: list[str] = []
+    for blk in WARN_LI.findall(head):
+        warnings.extend(_extract_tags(blk))
+
+    rating, categories = _parse_required_tags(head)
+
+    language = ""
+    m = LANG_DD.search(head)
+    if m:
+        language = strip_tags(m.group(1))
+
+    words = 0
+    m = WORDS_DD.search(head)
+    if m:
+        digits = re.sub(r"\D", "", strip_tags(m.group(1)))
+        words = int(digits) if digits else 0
+
+    chapters = ""
+    m = CHAPTERS_DD.search(head)
+    if m:
+        chapters = strip_tags(m.group(1))
+
+    summary = ""
+    m = SUMMARY_BQ.search(head)
+    if m:
+        summary = strip_html_paragraphs(m.group(1))
+
+    updated = None
+    m = UPDATED.search(head)
+    if m:
+        updated = int(m.group(1))
+
+    return {
+        "title": title,
+        "author": author,
+        "fandoms": fandoms,
+        "relationships": relationships,
+        "characters": characters,
+        "freeforms": freeforms,
+        "warnings": warnings,
+        "rating": rating,
+        "categories": categories,
+        "language": language,
+        "words": words,
+        "chapters": chapters,
+        "summary": summary,
+        "work_date": work_date,
+        "updated_at": updated,
+    }
+
+
+def parse_viewed_heading(text: str) -> dict[str, Any]:
+    """解析阅读历史条目的 h4.viewed.heading 文本。"""
+    plain = " ".join(strip_tags(text).split())
+    lower = plain.casefold()
+    raw_date = ""
+    iso_date = ""
+    m_date = re.search(r'last visited[:\s]+(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})', plain, re.I)
+    if m_date:
+        raw_date = m_date.group(1).strip()
+        for fmt in ("%d %b %Y", "%d %B %Y"):
+            try:
+                iso_date = datetime.strptime(raw_date, fmt).strftime("%Y-%m-%d")
+                break
+            except ValueError:
+                continue
+
+    visit_count = 0
+    if "visited once" in lower:
+        visit_count = 1
+    else:
+        m_cnt = re.search(r'visited\s+(\d+)\s+times?', plain, re.I)
+        if m_cnt:
+            visit_count = int(m_cnt.group(1))
+
+    status = ""
+    if "update available" in lower:
+        status = "update_available"
+    elif "minor edits" in lower:
+        status = "minor_edits"
+    elif "latest version" in lower:
+        status = "latest"
+
+    return {
+        "history_last_visited": raw_date,
+        "history_last_visited_date": iso_date,
+        "history_visit_count": visit_count,
+        "history_marked_for_later": "marked for later" in lower,
+        "history_status": status,
+        "is_deleted": "deleted work" in lower,
+    }
+
+
 def parse_page(page: str, current_page: int = 1) -> tuple[list[dict[str, Any]], int, bool]:
     """解析单页书签列表，返回 (可识别条目列表, 页面总书签 li 数, 是否有下一页)。"""
     tags = list(BLURB_TAG.finditer(page))
@@ -245,59 +433,12 @@ def parse_page(page: str, current_page: int = 1) -> tuple[list[dict[str, Any]], 
 
         user_mod = USER_MOD.search(seg)
         head, tail = (seg[: user_mod.start()], seg[user_mod.end():]) if user_mod else (seg, "")
-
-        work_date = ""
-        m = DATETIME.search(head)
-        if m:
-            work_date = strip_tags(m.group(1))
+        parsed = _parse_work_head(head)
 
         bookmark_date = ""
         m = DATETIME.search(tail)
         if m:
             bookmark_date = strip_tags(m.group(1))
-
-        title = ""
-        author = ""
-        m_head = HEADING.search(head)
-        if m_head:
-            heading_html = m_head.group(1)
-            m_title = WORK_TITLE.search(heading_html) or ANY_TITLE.search(heading_html)
-            if m_title:
-                title = strip_tags(m_title.group(1))
-            authors = [a for raw in AUTHOR_LINK.findall(heading_html) if (a := strip_tags(raw))]
-            if authors:
-                author = ", ".join(authors)
-            elif "Anonymous" in strip_tags(heading_html):
-                author = "Anonymous"
-
-        fandoms: list[str] = []
-        m = FANDOMS_BLOCK.search(head)
-        if m:
-            fandoms = _extract_tags(m.group(1))
-
-        relationships: list[str] = []
-        for blk in REL_LI.findall(head):
-            relationships.extend(_extract_tags(blk))
-
-        freeforms: list[str] = []
-        for blk in FREEFORM_LI.findall(head):
-            freeforms.extend(_extract_tags(blk))
-
-        words = 0
-        m = WORDS_DD.search(head)
-        if m:
-            digits = re.sub(r"\D", "", strip_tags(m.group(1)))
-            words = int(digits) if digits else 0
-
-        chapters = ""
-        m = CHAPTERS_DD.search(head)
-        if m:
-            chapters = strip_tags(m.group(1))
-
-        summary = ""
-        m = SUMMARY_BQ.search(head)
-        if m:
-            summary = strip_html_paragraphs(m.group(1))
 
         bookmark_tags: list[str] = []
         m = BM_TAGS_UL.search(tail)
@@ -309,29 +450,70 @@ def parse_page(page: str, current_page: int = 1) -> tuple[list[dict[str, Any]], 
         if m:
             bookmark_notes = strip_html_paragraphs(m.group(1))
 
-        updated = None
-        m = UPDATED.search(head)
-        if m:
-            updated = int(m.group(1))
-
         out.append(
             {
                 "bookmark_id": int(tag.group(1)),
                 "kind": kind,
                 "object_id": obj_id,
-                "title": title,
-                "author": author,
-                "fandoms": fandoms,
-                "relationships": relationships,
-                "freeforms": freeforms,
-                "words": words,
-                "chapters": chapters,
-                "summary": summary,
-                "work_date": work_date,
+                **parsed,
                 "bookmark_date": bookmark_date,
                 "bookmark_tags": bookmark_tags,
                 "bookmark_notes": bookmark_notes,
-                "updated_at": updated,
+            }
+        )
+    return out, len(tags), has_next
+
+
+def parse_history_page(page: str, current_page: int = 1) -> tuple[list[dict[str, Any]], int, bool]:
+    """解析单页 AO3 阅读历史列表，返回 (可识别条目列表, 页面总历史 li 数, 是否有下一页)。"""
+    tags = list(READING_BLURB_TAG.finditer(page))
+    has_next = has_next_page(page, len(tags), current_page)
+    out: list[dict[str, Any]] = []
+
+    for idx, tag in enumerate(tags):
+        if idx + 1 < len(tags):
+            end = tags[idx + 1].start()
+        else:
+            m_end = LIST_END.search(page, tag.end())
+            end = m_end.start() if m_end else len(page)
+        seg = page[tag.end(): end]
+
+        open_tag = tag.group(0)
+        m_id = WORK_ID_ATTR.search(open_tag)
+        if m_id:
+            obj_id = int(m_id.group(1))
+        else:
+            kind_match = KIND_ID.search(open_tag)
+            if not kind_match or kind_match.group(1) != "work":
+                continue
+            obj_id = int(kind_match.group(2))
+
+        user_mod = USER_MOD.search(seg)
+        head, tail = (seg[: user_mod.start()], seg[user_mod.end():]) if user_mod else (seg, "")
+        parsed = _parse_work_head(head)
+        is_mystery = not parsed["title"] and "mystery work" in strip_tags(head).casefold()
+        if is_mystery:
+            parsed["title"] = "Mystery Work"
+
+        m_viewed = VIEWED_HEADING.search(tail) or VIEWED_HEADING.search(seg)
+        viewed = parse_viewed_heading(m_viewed.group(1)) if m_viewed else {
+            "history_last_visited": "",
+            "history_last_visited_date": "",
+            "history_visit_count": 0,
+            "history_marked_for_later": False,
+            "history_status": "",
+            "is_deleted": False,
+        }
+        if viewed.pop("is_deleted", False):
+            continue
+
+        out.append(
+            {
+                "kind": "work",
+                "object_id": obj_id,
+                "is_mystery": is_mystery,
+                **parsed,
+                **viewed,
             }
         )
     return out, len(tags), has_next
@@ -457,21 +639,43 @@ def download_work(
 # 元数据合并 & 增量抓取流程
 # --------------------------------------------------------------------------
 def merge_blurb_metadata(
-    rec: dict[str, Any], blurb: dict[str, Any], *, work_fields: bool = True
+    rec: dict[str, Any], blurb: dict[str, Any], *, work_fields: bool = True, source: str = "bookmark"
 ) -> None:
-    """用书签页上现成的元数据补全本地记录。"""
+    """用书签或阅读历史页面上现成的元数据补全本地记录。"""
+    existing_sources = work_sources(rec) if rec else []
+    rec["sources"] = list(dict.fromkeys([*existing_sources, source]))
     if work_fields:
         for key in (*WORK_FIELDS, "work_date"):
             value = blurb.get(key)
             can_clear = blurb.get("title") and (key in TAG_FIELDS or key == "summary")
             if value or (can_clear and value is not None):
                 rec[key] = value
+        for key in ("characters", "warnings", "categories"):
+            value = blurb.get(key)
+            can_clear = blurb.get("title") and key in blurb
+            if value or (can_clear and value is not None):
+                rec[key] = list(value)
+        for key in ("rating", "language"):
+            if blurb.get(key):
+                rec[key] = blurb[key]
         if "freeforms" in blurb and blurb.get("title"):
             rec["all_freeforms"] = True
-    if blurb.get("bookmark_date"):
-        rec["bookmark_date"] = blurb["bookmark_date"]
-    rec["bookmark_tags"] = list(blurb.get("bookmark_tags") or [])
-    rec["bookmark_notes"] = str(blurb.get("bookmark_notes") or "")
+    if source == "bookmark":
+        if blurb.get("bookmark_date"):
+            rec["bookmark_date"] = blurb["bookmark_date"]
+        rec["bookmark_tags"] = list(blurb.get("bookmark_tags") or [])
+        rec["bookmark_notes"] = str(blurb.get("bookmark_notes") or "")
+    elif source == "history":
+        for key in (
+            "history_last_visited",
+            "history_last_visited_date",
+            "history_visit_count",
+            "history_marked_for_later",
+            "history_status",
+            "history_order",
+        ):
+            if key in blurb:
+                rec[key] = blurb[key]
 
 
 def record_change(
@@ -504,6 +708,9 @@ def run_stats() -> dict[str, int]:
         failed=0,
         downloaded=0,
         bytes=0,
+        history_pages=0,
+        history_seen=0,
+        history_indexed=0,
     )
 
 
@@ -512,6 +719,8 @@ def _archive_work(
     blurb: dict[str, Any], stop: threading.Event, stats: dict[str, int], *,
     retry: bool = False,
     downloader: Callable[[AO3Client, Config, dict[str, Any], str], tuple[bool, bytes, str]] | None = None,
+    source: str = "bookmark",
+    quiet_event: bool = False,
 ) -> bool:
     download_fn = downloader or download_work
     work_id = blurb["object_id"]
@@ -545,7 +754,10 @@ def _archive_work(
     if not capture and not targets:
         if not cfg.dry_run:
             if not retry:
-                merge_blurb_metadata(record, blurb, work_fields=False)
+                merge_blurb_metadata(record, blurb, work_fields=False, source=source)
+            if source == "bookmark":
+                record["metadata_only"] = False
+                record.pop("capture_requested", None)
             if not failed_formats and not record.get("error_count"):
                 for key in ("last_error", "failed_at_stamp", "failed_logged_in"):
                     record.pop(key, None)
@@ -570,7 +782,10 @@ def _archive_work(
 
     checked = now_iso()
     if not retry:
-        merge_blurb_metadata(record, blurb, work_fields=not (prior.get("article_saved") or existing_files))
+        merge_blurb_metadata(record, blurb, work_fields=not (prior.get("article_saved") or existing_files), source=source)
+    else:
+        existing_sources = work_sources(record) if record else []
+        record["sources"] = list(dict.fromkeys([*existing_sources, source]))
     article = None
     size = 0
     if capture:
@@ -603,12 +818,20 @@ def _archive_work(
                 record[key] = int(values[0])
             else:
                 record[key] = ", ".join(values)
+        for key, label in (("characters", "角色标签"), ("warnings", "警告"), ("categories", "分类")):
+            if label not in article.hidden_fields and label in article.fields:
+                record[key] = list(article.fields[label])
+        for key, label in (("rating", "分级"), ("language", "语言")):
+            if label not in article.hidden_fields and article.fields.get(label):
+                record[key] = ", ".join(article.fields[label])
         record.update(
             article_saved=True, bookmark_snapshot=current_bookmark,
             all_freeforms="附加标签" not in article.hidden_fields or bool(prior.get("all_freeforms")),
             hidden_fields=article.hidden_fields,
             updated_at=stamp, downloaded_at=checked, error_count=0,
+            metadata_only=False,
         )
+        record.pop("capture_requested", None)
         if blurb.get("work_date"):
             record["work_date"] = blurb["work_date"]
 
@@ -651,7 +874,7 @@ def _archive_work(
         stats["failed"] += 1
         return False
 
-    record, kind = archive.save_capture(wid, record, article, files)
+    record, kind = archive.save_capture(wid, record, article, files, quiet_event=quiet_event)
     works[wid] = record
     stats[{"new": "new", "updated": "updated", "metadata": "updated"}.get(kind, "unchanged")] += 1
     stats["downloaded"] += 1
@@ -673,6 +896,7 @@ def _scan_bookmark_pages(
     clear_flags_on_first_page: bool = False,
     downloader: Callable[[AO3Client, Config, dict[str, Any], str], tuple[bool, bytes, str]] | None = None,
     writer: Callable[[Path, bytes | str | Path], None] | None = None,
+    meta_out: dict[str, Any] | None = None,
 ) -> tuple[bool, bool]:
     """扫描书签分页列表。"""
     download_fn = downloader or download_work
@@ -741,6 +965,9 @@ def _scan_bookmark_pages(
             if clear_flags_on_first_page and not cfg.dry_run:
                 for rec in works.values():
                     rec.pop("flag", None)
+        if page == 1 and meta_out is not None and not meta_out.get("logged_in_user"):
+            if detected_user := extract_logged_in_user(html):
+                meta_out["logged_in_user"] = detected_user
 
         blurbs, total_li, has_next = parse_page(html, current_page=page)
         if total_li == 0:
@@ -981,6 +1208,245 @@ def _scan_bookmark_pages(
     return True, False
 
 
+def _resolve_history_user(cfg: Config, client: AO3Client, logged_in_user: str) -> str:
+    if logged_in_user:
+        return logged_in_user
+    if cfg.user and "@" not in cfg.user:
+        return cfg.user
+    if client.logged_in or client.has_credentials() or cfg.auth_mode == "cookie":
+        with contextlib.suppress(InterruptedError, HTTPError, RuntimeError, URLError, OSError):
+            home = client.get_text("/")
+            if found := extract_logged_in_user(home):
+                return found
+    return cfg.bookmark_user
+
+
+def _scan_history_pages(
+    cfg: Config,
+    client: AO3Client,
+    state: dict[str, Any],
+    stop: threading.Event,
+    stats: dict[str, int],
+    bookmark_seen_ids: set[str],
+    *,
+    archive: Archive,
+    logged_in_user: str = "",
+    downloader: Callable[[AO3Client, Config, dict[str, Any], str], tuple[bool, bytes, str]] | None = None,
+) -> bool:
+    """扫描 AO3 登录用户的阅读历史列表（/users/<user>/readings）。"""
+    if not client.logged_in and not client.has_credentials() and cfg.auth_mode != "cookie":
+        log.warning("已启用阅读历史同步，但当前未登录 AO3（仅公开模式），跳过历史记录抓取；请前往网页「账号安全」配置登录凭据。")
+        return not cfg.history_only
+
+    history_user = _resolve_history_user(cfg, client, logged_in_user)
+    if not history_user:
+        log.warning("未能确定阅读历史所属的 AO3 用户名，跳过历史记录同步")
+        return not cfg.history_only
+
+    works = state["works"]
+    history_seen_ids: set[str] = set()
+    history_state = archive.history_sync_state()
+    backfill_complete = bool(history_state.get("backfill_complete"))
+    user_quoted = quote(history_user, safe="")
+    idle_pages = 0
+    scan_ts_ms = int(time.time() * 1000)
+    item_index = 0
+    download_fn = downloader or download_work
+
+    for page in range(1, cfg.history_max_pages + 1):
+        if stop.is_set():
+            log.warning("收到停止信号，阅读历史扫描提前结束")
+            return False
+
+        path = f"/users/{user_quoted}/readings?page={page}"
+        try:
+            html = client.get_text(path)
+        except InterruptedError:
+            log.warning("收到停止信号，阅读历史扫描提前结束")
+            return False
+        except HTTPError as exc:
+            if exc.code == 404:
+                log.error("阅读历史 404：用户 %s 不存在或无法访问其阅读历史", history_user)
+            else:
+                log.error("阅读历史第 %d 页抓取失败: %s", page, exc)
+            stats["failed"] += 1
+            return False
+        except (RuntimeError, URLError, TimeoutError, OSError) as exc:
+            log.error("阅读历史第 %d 页抓取异常: %s", page, exc)
+            stats["failed"] += 1
+            return False
+
+        if page == 1:
+            logged = is_logged_in_html(html)
+            if logged:
+                client.logged_in = True
+            if not logged or looks_like_login_redirect(html.encode("utf-8", "replace")):
+                if client.has_credentials():
+                    log.info("阅读历史登录态失效，正在重新登录…")
+                    try:
+                        ok = client.login(force=True)
+                    except (InterruptedError, HTTPError, RuntimeError, URLError, OSError) as exc:
+                        log.error("重新登录异常，中止阅读历史同步: %s", exc)
+                        stats["failed"] += 1
+                        return False
+                    if not ok:
+                        log.error("重新登录失败，中止阅读历史同步")
+                        stats["failed"] += 1
+                        return False
+                    try:
+                        html = client.get_text(path)
+                    except (InterruptedError, HTTPError, RuntimeError, URLError, OSError) as exc:
+                        log.error("重登后抓取阅读历史第 1 页失败: %s", exc)
+                        stats["failed"] += 1
+                        return False
+                elif cfg.auth_mode == "cookie":
+                    raise CookieExpiredError("AO3 登录 Cookie 已过期（仅 Cookie 模式），请在网页「账号与安全」重新登录")
+                else:
+                    log.warning("当前未登录 AO3，无法读取阅读历史")
+                    return not cfg.history_only
+
+        entries, total_li, has_next = parse_history_page(html, current_page=page)
+        if page == 1 and total_li == 0:
+            lower = html.casefold()
+            if any(msg in lower for msg in ("don't have permission", "history is not enabled", "turn on viewing history")):
+                log.error("AO3 未开启阅读历史或无权限查看用户 %s 的阅读历史", history_user)
+                stats["failed"] += 1
+                return False
+
+        if total_li == 0:
+            if not cfg.dry_run:
+                archive.set_history_sync_state({
+                    "backfill_complete": True,
+                    "last_synced_at": now_iso(),
+                    "total_pages": page - 1,
+                    "total_seen": stats["history_seen"],
+                })
+            log.info("阅读历史第 %d 页没有记录，翻页结束", page)
+            return True
+
+        stats["history_pages"] += 1
+        stats["pages"] += 1
+        log.info("阅读历史第 %d 页：%d 条记录", page, total_li)
+
+        page_changed = 0
+        for b in entries:
+            if stop.is_set():
+                log.warning("收到停止信号，正在保存阅读历史进度并退出…")
+                return False
+
+            b_key = f"work:{b['object_id']}"
+            if b_key in history_seen_ids:
+                continue
+            history_seen_ids.add(b_key)
+
+            wid = str(b["object_id"])
+            item_index += 1
+            stats["seen"] += 1
+            stats["history_seen"] += 1
+
+            prior = works.get(wid, {})
+            already_bookmarked = b_key in bookmark_seen_ids or (bool(prior) and "bookmark" in work_sources(prior))
+            is_new_to_history = (not prior) or ("history" not in work_sources(prior))
+            history_changed = is_new_to_history or any(
+                prior.get(k) != b.get(k)
+                for k in ("history_last_visited_date", "history_visit_count", "history_marked_for_later", "history_status")
+            )
+            work_updated = bool(b.get("updated_at") and b.get("updated_at") != prior.get("updated_at"))
+            order_val = scan_ts_ms - item_index
+
+            if b_key in bookmark_seen_ids:
+                record = dict(prior)
+                entry_payload = dict(b)
+                if history_changed or not record.get("history_order"):
+                    entry_payload["history_order"] = order_val
+                else:
+                    entry_payload.pop("history_order", None)
+                merge_blurb_metadata(record, entry_payload, work_fields=False, source="history")
+                if not cfg.dry_run and record != prior:
+                    archive.save_status(wid, record)
+                    works[wid] = record
+                if history_changed:
+                    page_changed += 1
+                continue
+
+            if cfg.history_mode == "full" or prior.get("capture_requested") or already_bookmarked:
+                if b.get("is_mystery") and not prior.get("article_saved"):
+                    log.debug("  跳过尚未公开的 Mystery Work [%s]", wid)
+                    continue
+                entry_payload = dict(b)
+                if history_changed or not prior.get("history_order"):
+                    entry_payload["history_order"] = order_val
+                try:
+                    did_archive = _archive_work(
+                        cfg, client, archive, works, entry_payload, stop, stats,
+                        downloader=download_fn, source="history", quiet_event=not already_bookmarked,
+                    )
+                except CookieExpiredError:
+                    raise
+                except InterruptedError:
+                    log.warning("收到停止信号，正在保存已完成进度并退出…")
+                    return False
+                if did_archive or history_changed:
+                    page_changed += 1
+                if cfg.max_downloads and (stats["new"] + stats["updated"] if cfg.dry_run else stats["downloaded"]) >= cfg.max_downloads:
+                    log.info("已达本次处理上限 %d，停止阅读历史抓取", cfg.max_downloads)
+                    return True
+                continue
+
+            # metadata 模式：仅索引作品元数据与阅读历史字段，不抓正文
+            record = dict(prior)
+            entry_payload = dict(b)
+            if history_changed or not prior.get("history_order"):
+                entry_payload["history_order"] = order_val
+            merge_blurb_metadata(record, entry_payload, work_fields=not prior.get("article_saved"), source="history")
+            record["metadata_only"] = not bool(prior.get("article_saved"))
+            if b.get("updated_at") and not prior.get("article_saved"):
+                record["updated_at"] = b["updated_at"]
+            if record != prior:
+                if is_new_to_history or history_changed or work_updated or not prior.get("history_indexed_at"):
+                    record["history_indexed_at"] = now_iso()
+                if not cfg.dry_run:
+                    archive.save_status(wid, record)
+                    works[wid] = record
+                stats["history_indexed"] += 1
+                page_changed += 1
+            else:
+                stats["unchanged"] += 1
+
+        if not cfg.dry_run:
+            touch_marker(cfg.running_file)
+
+        if not has_next:
+            if not cfg.dry_run:
+                archive.set_history_sync_state({
+                    "backfill_complete": True,
+                    "last_synced_at": now_iso(),
+                    "total_pages": page,
+                    "total_seen": stats["history_seen"],
+                })
+            log.info("阅读历史已到最后一页（第 %d 页）", page)
+            return True
+
+        idle_pages = 0 if page_changed else idle_pages + 1
+        if (
+            backfill_complete
+            and not cfg.refresh_content
+            and cfg.history_stop_after_idle_pages > 0
+            and idle_pages >= cfg.history_stop_after_idle_pages
+        ):
+            log.info("阅读历史连续 %d 页无新增或变更，提前结束翻页", idle_pages)
+            return True
+
+    if not cfg.dry_run:
+        archive.set_history_sync_state({
+            "backfill_complete": backfill_complete,
+            "last_synced_at": now_iso(),
+            "total_pages": cfg.history_max_pages,
+            "total_seen": stats["history_seen"],
+        })
+    return True
+
+
 def retry_works(
     cfg: Config, client: AO3Client, archive: Archive, state: dict[str, Any], stop: threading.Event,
     *,
@@ -989,8 +1455,15 @@ def retry_works(
     works = state["works"]
     targets = [
         wid for wid, record in works.items()
-        if not record.get("article_saved") or record.get("error_count")
-        or missing_attachments(record, cfg.formats, work_files(record))
+        if record.get("capture_requested")
+        or (
+            (not record.get("metadata_only") or (cfg.sync_history and cfg.history_mode == "full"))
+            and (
+                not record.get("article_saved")
+                or record.get("error_count")
+                or missing_attachments(record, cfg.formats, work_files(record))
+            )
+        )
     ]
     stats = run_stats()
     log.info("待补抓 %d 篇作品", len(targets))
@@ -998,6 +1471,7 @@ def retry_works(
         if stop.is_set():
             return stats, False
         record = works[wid]
+        is_bookmark = "bookmark" in work_sources(record)
         blurb = {
             "object_id": int(wid),
             "title": record.get("title", ""),
@@ -1005,7 +1479,11 @@ def retry_works(
         }
         stats["seen"] += 1
         touch_marker(cfg.running_file)
-        _archive_work(cfg, client, archive, works, blurb, stop, stats, retry=True, downloader=downloader)
+        _archive_work(
+            cfg, client, archive, works, blurb, stop, stats, retry=True,
+            downloader=downloader, source="bookmark" if is_bookmark else "history",
+            quiet_event=not is_bookmark,
+        )
         if cfg.max_downloads and stats["downloaded"] >= cfg.max_downloads:
             break
     return stats, True
@@ -1020,30 +1498,11 @@ def run_once(
 ) -> tuple[dict[str, int], bool]:
     stats = run_stats()
     seen_ids: set[str] = set()
+    scan_meta: dict[str, Any] = {}
+    page_ok = True
 
-    page_ok, stopped_early = _scan_bookmark_pages(
-        cfg,
-        client,
-        state,
-        stop,
-        stats,
-        seen_ids,
-        archive=archive,
-        sort_by_updated=False,
-        clear_flags_on_first_page=True,
-        downloader=downloader,
-        writer=writer,
-    )
-
-    if (
-        page_ok
-        and stopped_early
-        and cfg.stop_after_idle_pages > 0
-        and not stop.is_set()
-        and not (cfg.max_downloads and stats["downloaded"] >= cfg.max_downloads)
-    ):
-        log.info("补扫按「作品更新时间」排序的书签页，检查早期收藏的连载更新…")
-        ok2, _ = _scan_bookmark_pages(
+    if not cfg.history_only:
+        page_ok, stopped_early = _scan_bookmark_pages(
             cfg,
             client,
             state,
@@ -1051,12 +1510,49 @@ def run_once(
             stats,
             seen_ids,
             archive=archive,
-            sort_by_updated=True,
-            clear_flags_on_first_page=False,
+            sort_by_updated=False,
+            clear_flags_on_first_page=True,
             downloader=downloader,
             writer=writer,
+            meta_out=scan_meta,
         )
-        page_ok = page_ok and ok2
+
+        if (
+            page_ok
+            and stopped_early
+            and cfg.stop_after_idle_pages > 0
+            and not stop.is_set()
+            and not (cfg.max_downloads and stats["downloaded"] >= cfg.max_downloads)
+        ):
+            log.info("补扫按「作品更新时间」排序的书签页，检查早期收藏的连载更新…")
+            ok2, _ = _scan_bookmark_pages(
+                cfg,
+                client,
+                state,
+                stop,
+                stats,
+                seen_ids,
+                archive=archive,
+                sort_by_updated=True,
+                clear_flags_on_first_page=False,
+                downloader=downloader,
+                writer=writer,
+            )
+            page_ok = page_ok and ok2
+
+    if (cfg.sync_history or cfg.history_only) and archive is not None and not stop.is_set():
+        hist_ok = _scan_history_pages(
+            cfg,
+            client,
+            state,
+            stop,
+            stats,
+            seen_ids,
+            archive=archive,
+            logged_in_user=str(scan_meta.get("logged_in_user") or ""),
+            downloader=downloader,
+        )
+        page_ok = hist_ok if cfg.history_only else (page_ok and hist_ok)
 
     return stats, page_ok
 
@@ -1076,6 +1572,10 @@ def settings_for_config(cfg: Config) -> BackupSettings:
         max_pages=cfg.max_pages,
         timeout=cfg.timeout,
         prefer_ipv4=cfg.prefer_ipv4,
+        sync_history=cfg.sync_history,
+        history_mode=cfg.history_mode if cfg.history_mode in HISTORY_MODES else "metadata",
+        history_max_pages=cfg.history_max_pages,
+        history_stop_after_idle_pages=cfg.history_stop_after_idle_pages,
     )
 
 
@@ -1114,4 +1614,8 @@ def configured_backup(
         max_pages=settings.max_pages,
         timeout=settings.timeout,
         prefer_ipv4=settings.prefer_ipv4,
+        sync_history=settings.sync_history,
+        history_mode=settings.history_mode if settings.history_mode in HISTORY_MODES else "metadata",
+        history_max_pages=settings.history_max_pages,
+        history_stop_after_idle_pages=settings.history_stop_after_idle_pages,
     )

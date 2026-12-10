@@ -20,10 +20,10 @@ from uuid import uuid4
 
 from ao3_db import (
     ANCHOR_MODES, AO3_AUTH_MODES, BACKUP_ACTIONS, CREDENTIAL_KEY_FILE,
-    DOWNLOAD_FORMATS, INTERVAL_UNITS, PBKDF2_ITERATIONS, SCHEDULE_MODES,
-    SETUP_ALPHABET, SETUP_TOKEN_FILE, UNIT_SECONDS, VISIT_WINDOW_SECONDS,
-    WEEKDAY_LABELS, ArchiveFile, Database, Version, encode, parse_hhmm,
-    timestamp,
+    DOWNLOAD_FORMATS, HISTORY_MODES, INTERVAL_UNITS, PBKDF2_ITERATIONS,
+    SCHEDULE_MODES, SETUP_ALPHABET, SETUP_TOKEN_FILE, UNIT_SECONDS,
+    VISIT_WINDOW_SECONDS, WEEKDAY_LABELS, WORK_SOURCES, ArchiveFile, Database,
+    Version, encode, parse_hhmm, timestamp, work_sources,
 )
 from ao3_diff import Export, WORK_FIELDS, read_export
 
@@ -107,6 +107,10 @@ class BackupSettings:
     max_pages: int = 200
     timeout: int = 60
     prefer_ipv4: bool = True
+    sync_history: bool = False
+    history_mode: str = "metadata"
+    history_max_pages: int = 200
+    history_stop_after_idle_pages: int = 3
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> BackupSettings:
@@ -157,7 +161,19 @@ class BackupSettings:
                 cleaned["timeout"] = min(600, max(5, int(cleaned["timeout"])))
             except (TypeError, ValueError):
                 cleaned["timeout"] = 60
-        for flag in ("formats_configured", "run_on_start", "prefer_ipv4"):
+        if "history_mode" in cleaned:
+            cleaned["history_mode"] = cleaned["history_mode"] if cleaned["history_mode"] in HISTORY_MODES else "metadata"
+        if "history_max_pages" in cleaned:
+            try:
+                cleaned["history_max_pages"] = min(5000, max(1, int(cleaned["history_max_pages"])))
+            except (TypeError, ValueError):
+                cleaned["history_max_pages"] = 200
+        if "history_stop_after_idle_pages" in cleaned:
+            try:
+                cleaned["history_stop_after_idle_pages"] = min(500, max(0, int(cleaned["history_stop_after_idle_pages"])))
+            except (TypeError, ValueError):
+                cleaned["history_stop_after_idle_pages"] = 3
+        for flag in ("formats_configured", "run_on_start", "prefer_ipv4", "sync_history"):
             if flag in cleaned:
                 cleaned[flag] = bool(cleaned[flag])
         return cls(**cleaned)
@@ -633,12 +649,12 @@ class ReaderStateRepo:
                 row = db.execute("SELECT * FROM readers WHERE id=?", (cookie,)).fetchone()
                 if row and (not visit or (
                     now - row["overview_at"] < VISIT_WINDOW_SECONDS and row["last_overview"] >=
-                    db.execute("SELECT coalesce(max(id), 0) FROM events WHERE kind!='file'").fetchone()[0]
+                    db.execute("SELECT coalesce(max(id), 0) FROM events WHERE kind NOT IN ('file', 'history')").fetchone()[0]
                 )):
                     return dict(row), False
         with self.db.write() as db:
             row = db.execute("SELECT * FROM readers WHERE id=?", (cookie,)).fetchone() if cookie else None
-            latest = db.execute("SELECT coalesce(max(id), 0) FROM events WHERE kind!='file'").fetchone()[0]
+            latest = db.execute("SELECT coalesce(max(id), 0) FROM events WHERE kind NOT IN ('file', 'history')").fetchone()[0]
             if row is None:
                 rid = uuid4().hex
                 db.execute("INSERT INTO readers VALUES (?, ?, ?, ?, ?)", (rid, latest, latest, latest, now))
@@ -660,10 +676,10 @@ class ReaderStateRepo:
             db.execute("BEGIN")
             rows = db.execute(
                 """
-                WITH latest AS (SELECT work_id, max(id) AS last_event FROM events WHERE kind!='file' GROUP BY work_id)
+                WITH latest AS (SELECT work_id, max(id) AS last_event FROM events WHERE kind NOT IN ('file', 'history') GROUP BY work_id)
                 SELECT w.*, e.id AS last_event, e.kind, e.labels, e.happened_at,
                        coalesce(r.through, ?) AS read_through,
-                       (SELECT count(*) FROM events x WHERE x.work_id=w.id AND x.kind!='file' AND x.id>?) AS after_visit,
+                       (SELECT count(*) FROM events x WHERE x.work_id=w.id AND x.kind NOT IN ('file', 'history') AND x.id>?) AS after_visit,
                        (SELECT max(id) FROM versions v WHERE v.work_id=w.id AND v.document_digest IS NOT NULL) AS readable_version,
                        v.parse_error, json_extract(d.body, '$.fields') AS article_fields
                 FROM works w LEFT JOIN latest l ON l.work_id=w.id
@@ -690,7 +706,7 @@ class ReaderStateRepo:
                 """
                 SELECT e.* FROM works w
                 LEFT JOIN work_reads r ON r.work_id=w.id AND r.reader_id=?
-                JOIN events e ON e.work_id=w.id AND e.kind!='file' AND e.id>min(?, coalesce(r.through, ?))
+                JOIN events e ON e.work_id=w.id AND e.kind NOT IN ('file', 'history') AND e.id>min(?, coalesce(r.through, ?))
                 ORDER BY e.id DESC
                 """,
                 (reader["id"], reader["since"], reader["baseline"]),
@@ -752,7 +768,7 @@ class ReaderStateRepo:
             seq = db.execute(
                 """
                 SELECT max(id) FROM events
-                WHERE work_id=? AND kind!='file' AND version_id<=?
+                WHERE work_id=? AND kind NOT IN ('file', 'history') AND version_id<=?
                     AND id>coalesce((SELECT through FROM work_reads WHERE reader_id=? AND work_id=?), ?)
                 """,
                 (wid, vid, reader["id"], wid, reader["baseline"]),
@@ -939,11 +955,34 @@ class WorkArchiveRepo:
         with self.db.write() as db:
             self._set_record(db, wid, record)
 
+    def request_capture(self, wid: str) -> bool:
+        with self.db.write() as db:
+            row = db.execute("SELECT record FROM works WHERE id=?", (wid,)).fetchone()
+            if row is None:
+                return False
+            record = json.loads(row["record"])
+            record["capture_requested"] = True
+            record["metadata_only"] = False
+            record["error_count"] = 0
+            for key in ("last_error", "failed_at_stamp", "failed_logged_in"):
+                record.pop(key, None)
+            self._set_record(db, wid, record)
+            return True
+
+    def history_sync_state(self) -> dict[str, Any]:
+        with self.db.connect(readonly=True) as db:
+            return dict(self.db.get_setting(db, "history_sync_state") or {})
+
+    def set_history_sync_state(self, state: dict[str, Any]) -> None:
+        with self.db.write() as db:
+            self.db.set_setting(db, "history_sync_state", dict(state))
+
     def save_capture(
         self, wid: str, record: dict[str, Any], article: Export | None,
         files: dict[str, tuple[str, bytes]],
         *,
         differ: Callable[[Export | None, Export | None, dict[str, Any], dict[str, Any]], list[Any]] | None = None,
+        quiet_event: bool = False,
     ) -> tuple[dict[str, Any], str]:
         with self.db.write() as db:
             previous = db.execute(
@@ -1000,7 +1039,8 @@ class WorkArchiveRepo:
                     "capture", new_meta, current, digest,
                 )
                 if kind:
-                    self._event(db, wid, vid, kind, record["downloaded_at"], changes)
+                    event_kind = "history" if quiet_event and kind in {"new", "updated", "metadata"} else kind
+                    self._event(db, wid, vid, event_kind, record["downloaded_at"], changes)
             else:
                 self._attach(db, old_id, {ext: file for ext, file in current.items() if ext not in old_files})
                 if old_article is not None:

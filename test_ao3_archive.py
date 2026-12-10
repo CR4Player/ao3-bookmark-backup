@@ -1194,5 +1194,278 @@ class SQLiteArchiveTests(unittest.TestCase):
             err_429.close()
 
 
+def reading_blurb(
+    wid, title, stamp, *, author="织字人", fandom="原创作品", rel="A/B", char="角色甲",
+    tag="悬疑", warning="No Archive Warnings Apply", rating="Teen And Up Audiences",
+    category="M/M", language="中文", words=1200, chapters="2/2",
+    summary="海港的来信。", visited_text="Last visited: 08 Dec 2026 (Latest version.) Visited 3 times",
+    deleted=False,
+):
+    if deleted:
+        return (
+            '<li class="deleted reading work blurb group" role="article">'
+            '<div class="user module group">'
+            '<h4 class="viewed heading">(Deleted work, last visited 01 Dec 2026)</h4>'
+            '</div></li>'
+        )
+    return (
+        f'<li id="work_{wid}" class="reading work blurb group" role="article">'
+        '<div class="header module">'
+        f'<!-- updated_at={stamp} -->'
+        f'<h4 class="heading"><a href="/works/{wid}">{title}</a> by <a rel="author" href="/users/a">{author}</a></h4>'
+        f'<h5 class="fandoms heading"><a class="tag">{fandom}</a></h5>'
+        '<ul class="required-tags">'
+        f'<li><span class="rating-teen rating" title="{rating}"></span></li>'
+        f'<li><span class="category-slash category" title="{category}"></span></li>'
+        '</ul>'
+        '<p class="datetime">08 Dec 2026</p></div>'
+        '<ul class="tags commas">'
+        f'<li class="warnings"><a class="tag">{warning}</a></li>'
+        f'<li class="relationships"><a class="tag">{rel}</a></li>'
+        f'<li class="characters"><a class="tag">{char}</a></li>'
+        f'<li class="freeforms"><a class="tag">{tag}</a></li>'
+        '</ul>'
+        f'<blockquote class="userstuff summary"><p>{summary}</p></blockquote>'
+        f'<dl class="stats"><dd class="language">{language}</dd>'
+        f'<dd class="words">{words}</dd><dd class="chapters">{chapters}</dd></dl>'
+        '<div class="user module group">'
+        f'<h4 class="viewed heading">{visited_text}</h4>'
+        '</div></li>'
+    )
+
+
+class HistoryClient:
+    def __init__(self, *, bookmark_pages=None, history_pages=None, work_pages=None, logged_in=True, user="alice"):
+        self.bookmark_pages = bookmark_pages or {1: ""}
+        self.history_pages = history_pages or {1: ""}
+        self.work_pages = work_pages or {}
+        self.logged_in = logged_in
+        self.user = user
+        self.requests = []
+        self.history_requests = []
+
+    def has_credentials(self):
+        return self.logged_in
+
+    def login(self, force=False):
+        return self.logged_in
+
+    def get_text(self, path):
+        self.requests.append(path)
+        login_nav = f'<a href="/users/logout">Log Out</a><a href="/users/{self.user}/readings">My History</a>' if self.logged_in else ""
+        if "/readings" in path:
+            self.history_requests.append(path)
+            m = __import__("re").search(r"page=(\d+)", path)
+            p = int(m.group(1)) if m else 1
+            return login_nav + self.history_pages.get(p, "")
+        m = __import__("re").search(r"page=(\d+)", path)
+        p = int(m.group(1)) if m else 1
+        return login_nav + self.bookmark_pages.get(p, "")
+
+    def get_bytes(self, path):
+        self.requests.append(path)
+        wid = int(path.split("/")[2].split("?")[0])
+        raw = self.work_pages[wid]
+        if self.logged_in and b"/users/logout" not in raw:
+            raw = raw.replace(b"<body>", b'<body><a href="/users/logout">Log Out</a>', 1)
+        return raw
+
+
+class ReadingHistoryTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.out = Path(temp.name)
+        self.archive = Archive(self.out)
+        self.archive.initialize()
+        self.cfg = replace(
+            backup.Config("alice", self.out, user="alice", password="pw", auth_mode="encrypted"),
+            formats=(),
+            sync_history=True,
+            history_mode="metadata",
+        )
+
+    def test_parse_history_page_variants(self):
+        html = (
+            '<ol class="reading work index group">'
+            + reading_blurb(201, "第一篇", 1000, visited_text="Last visited: 08 Dec 2026 (Update available.) Visited once (Marked for Later.)")
+            + reading_blurb(202, "第二篇", 900, visited_text="Last visited: 14 Oct 2026 (Latest version.) Visited 5 times")
+            + reading_blurb(0, "", 0, deleted=True)
+            + '</ol>'
+            '<ol class="pagination"><li class="next"><a href="/users/alice/readings?page=2">Next →</a></li></ol>'
+        )
+        entries, total_li, has_next = backup.parse_history_page(html, current_page=1)
+        self.assertEqual(total_li, 3)
+        self.assertTrue(has_next)
+        self.assertEqual(len(entries), 2)
+
+        first, second = entries
+        self.assertEqual((first["object_id"], first["title"], first["rating"], first["categories"]), (201, "第一篇", "Teen And Up Audiences", ["M/M"]))
+        self.assertEqual((first["characters"], first["warnings"], first["language"]), (["角色甲"], ["No Archive Warnings Apply"], "中文"))
+        self.assertEqual((first["history_last_visited_date"], first["history_visit_count"], first["history_marked_for_later"], first["history_status"]),
+                         ("2026-12-08", 1, True, "update_available"))
+        self.assertEqual((second["history_last_visited_date"], second["history_visit_count"], second["history_marked_for_later"], second["history_status"]),
+                         ("2026-10-14", 5, False, "latest"))
+
+    def test_sync_history_metadata_mode_and_bookmark_merge(self):
+        bm_page = "<ol>" + bookmark(101, "书签重叠篇", 100, note="我自己的书签笔记") + "</ol>"
+        hist_page = (
+            '<ol class="reading work index group">'
+            + reading_blurb(101, "书签重叠篇", 100, visited_text="Last visited: 09 Dec 2026 (Latest version.) Visited 4 times")
+            + reading_blurb(202, "纯历史作品", 200, char="特殊角色", tag="哨向", summary="只在历史里看过",
+                            visited_text="Last visited: 10 Dec 2026 (Update available.) Visited once (Marked for Later.)")
+            + "</ol>"
+        )
+        client = HistoryClient(
+            bookmark_pages={1: bm_page},
+            history_pages={1: hist_page},
+            work_pages={101: work_page()},
+        )
+        state = self.archive.scan_state(self.cfg.bookmark_user)
+        stats, ok = backup.run_once(self.cfg, client, state, threading.Event(), archive=self.archive)
+        self.assertTrue(ok)
+        self.assertEqual(stats["downloaded"], 1)
+        self.assertEqual(stats["history_indexed"], 1)
+        # 202 should NOT trigger /works/202 download in metadata mode
+        self.assertFalse(any(req.startswith("/works/202") for req in client.requests))
+
+        reader, _ = self.archive.reader("", visit=True)
+        # Bookmark note preserved, sources merged
+        rec_101, _, _, _ = self.archive.detail("101", reader)
+        self.assertEqual(rec_101["bookmark_notes"], "我自己的书签笔记")
+        self.assertEqual(rec_101["sources"], ["bookmark", "history"])
+        self.assertEqual((rec_101["history_last_visited_date"], rec_101["history_visit_count"]), ("2026-12-09", 4))
+
+        # History-only 202 indexed cleanly without polluting since/unread/failed
+        rec_202, versions_202, events_202, _ = self.archive.detail("202", reader)
+        self.assertEqual(rec_202["sources"], ["history"])
+        self.assertTrue(rec_202["metadata_only"])
+        self.assertTrue(rec_202["history_marked_for_later"])
+        self.assertEqual((len(versions_202), len(events_202)), (0, 0))
+
+        # Overview search & counts
+        all_html = overview_html(self.archive, reader, "", "", "event")
+        self.assertIn("纯历史作品", all_html)
+        self.assertIn("仅索引", all_html)
+        for quiet_view in ("since", "unread", "failed"):
+            html_q = overview_html(self.archive, reader, quiet_view, "", "event")
+            self.assertNotIn("纯历史作品", html_q)
+
+        # retry_works skips metadata_only works unless requested
+        retry_stats, retry_ok = backup.retry_works(self.cfg, client, self.archive, self.archive.scan_state("alice"), threading.Event())
+        self.assertTrue(retry_ok)
+        self.assertEqual(retry_stats["seen"], 0)
+
+    def test_sync_history_full_mode_and_quiet_events(self):
+        cfg = replace(self.cfg, history_mode="full", history_only=True)
+        hist_page = "<ol>" + reading_blurb(301, "全文历史篇", 300) + "</ol>"
+        client = HistoryClient(
+            history_pages={1: hist_page},
+            work_pages={301: work_page(body="历史正文内容").replace("示例作品".encode(), "全文历史篇".encode())},
+        )
+        reader, _ = self.archive.reader("", visit=True)
+        state = self.archive.scan_state(cfg.bookmark_user)
+        stats, ok = backup.run_once(cfg, client, state, threading.Event(), archive=self.archive)
+        self.assertTrue(ok)
+        self.assertEqual(stats["downloaded"], 1)
+        rec, versions, events, _ = self.archive.detail("301", reader)
+        self.assertFalse(rec["metadata_only"])
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(events[0]["kind"], "history")
+        version, article, _ = self.archive.read_latest_article("301")
+        self.assertIn("历史正文内容", article.to_markdown(version.metadata))
+        # Quiet event does not inflate since/unread
+        self.assertEqual(overview_html(self.archive, reader, "since", "", "event").count("全文历史篇"), 0)
+        self.assertEqual(overview_html(self.archive, reader, "unread", "", "event").count("全文历史篇"), 0)
+        self.assertIn("全文历史篇", overview_html(self.archive, reader, "all", "", "event"))
+
+    def test_sync_history_incremental_stop_and_backfill(self):
+        p1 = "<ol>" + reading_blurb(401, "第一页", 100) + '</ol><ol class="pagination"><li class="next"><a href="/users/alice/readings?page=2">Next</a></li></ol>'
+        p2 = "<ol>" + reading_blurb(402, "第二页", 100) + '</ol><ol class="pagination"><li class="next"><a href="/users/alice/readings?page=3">Next</a></li></ol>'
+        p3 = "<ol>" + reading_blurb(403, "第三页", 100) + "</ol>"
+        cfg = replace(self.cfg, history_only=True, history_stop_after_idle_pages=1)
+        client = HistoryClient(history_pages={1: p1, 2: p2, 3: p3})
+
+        # First run: backfill_complete is False -> scans all 3 pages even if idle limit is 1
+        _, ok1 = backup.run_once(cfg, client, self.archive.scan_state("alice"), threading.Event(), archive=self.archive)
+        self.assertTrue(ok1)
+        self.assertEqual(len(client.history_requests), 3)
+        self.assertTrue(self.archive.history_sync_state()["backfill_complete"])
+
+        # Second run with identical history: stops after 1 idle page!
+        client.history_requests.clear()
+        _, ok2 = backup.run_once(cfg, client, self.archive.scan_state("alice"), threading.Event(), archive=self.archive)
+        self.assertTrue(ok2)
+        self.assertEqual(len(client.history_requests), 1)
+
+    def test_history_on_demand_capture_and_web_filters(self):
+        bm_page = "<ol>" + bookmark(101, "我的书签", 100) + "</ol>"
+        hist_page = (
+            "<ol>"
+            + reading_blurb(202, "特殊历史篇", 200, char="哈利波特", tag="时间旅行",
+                            visited_text="Last visited: 01 Dec 2026 (Latest version.) Visited 2 times (Marked for Later.)")
+            + reading_blurb(203, "普通历史篇", 150, char="赫敏",
+                            visited_text="Last visited: 10 Dec 2026 (Latest version.) Visited 1 time")
+            + "</ol>"
+        )
+        client = HistoryClient(
+            bookmark_pages={1: bm_page},
+            history_pages={1: hist_page},
+            work_pages={
+                101: work_page().replace("示例作品".encode(), "我的书签".encode()),
+                202: work_page(body="按需抓取的正文").replace("示例作品".encode(), "特殊历史篇".encode()),
+            },
+        )
+        _, ok = backup.run_once(self.cfg, client, self.archive.scan_state("alice"), threading.Event(), archive=self.archive)
+        self.assertTrue(ok)
+        reader, _ = self.archive.reader("", visit=True)
+
+        # Search by history character tag & filter by source/later & sort by visited
+        search_html = overview_html(self.archive, reader, "all", "哈利波特", "event")
+        self.assertIn("特殊历史篇", search_html)
+        self.assertNotIn("普通历史篇", search_html)
+
+        bm_only = overview_html(self.archive, reader, "all", "", "event", source="bookmark")
+        self.assertIn("我的书签", bm_only)
+        self.assertNotIn("特殊历史篇", bm_only)
+
+        later_only = overview_html(self.archive, reader, "all", "", "visited", source="history", later=True)
+        self.assertIn("特殊历史篇", later_only)
+        self.assertNotIn("普通历史篇", later_only)
+
+        # Schedule settings form & submitted_settings round-trip
+        sched_form = schedule_html(self.archive, reader)
+        self.assertIn('name="sync_history"', sched_form)
+        self.assertIn('name="history_mode"', sched_form)
+        parsed = submitted_settings({
+            "bookmark_user": "alice", "delay": "1.5", "retries": "4", "max_errors": "5",
+            "schedule_mode": "daily", "run_at": "04:00",
+            "history_present": "1", "sync_history": "1", "history_mode": "full",
+            "history_max_pages": "50", "history_stop_after_idle_pages": "2",
+        })
+        self.assertTrue(parsed.sync_history)
+        self.assertEqual((parsed.history_mode, parsed.history_max_pages, parsed.history_stop_after_idle_pages), ("full", 50, 2))
+
+        # On-demand capture request on metadata-only work 202
+        _, page_202 = work_html(self.archive, reader, "202", {})
+        self.assertIn("抓取正文到本地", page_202)
+        self.assertTrue(self.archive.request_capture("202"))
+        r_stats, r_ok = backup.retry_works(self.cfg, client, self.archive, self.archive.scan_state("alice"), threading.Event())
+        self.assertTrue(r_ok)
+        self.assertEqual(r_stats["downloaded"], 1)
+        _, article, _ = self.archive.read_latest_article("202")
+        self.assertIn("按需抓取的正文", article.to_markdown({}))
+
+    def test_sync_history_skips_cleanly_in_public_mode(self):
+        cfg = replace(self.cfg, user="", password="", auth_mode="public", sync_history=True)
+        client = FixtureClient([bookmark(101, "公开书签", 100)], {101: work_page()})
+        # FixtureClient doesn't serve full work_page in get_bytes unless PageClient; use PageClient
+        p_client = PageClient(bookmark(101, "公开书签", 100), html_export(), work_page())
+        stats, ok = backup.run_once(cfg, p_client, self.archive.scan_state("alice"), threading.Event(), archive=self.archive)
+        self.assertTrue(ok)
+        self.assertEqual(stats["downloaded"], 1)
+        self.assertEqual(stats["history_indexed"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -12,11 +12,12 @@ from typing import Any
 
 from ao3_db import (
     ANCHOR_MODES, AO3_AUTH_MODES, BACKUP_ACTIONS, BACKUP_LOG, BACKUP_RUNS,
-    CREDENTIAL_KEY_FILE, DATABASE_NAME, DOWNLOAD_FORMATS, INTERVAL_UNITS,
-    PBKDF2_ITERATIONS, REVISION_NAME, SCHEDULE_MODES, SCHEMA, SETUP_ALPHABET,
-    SETUP_TOKEN_FILE, UNIT_SECONDS, VISIT_WINDOW_SECONDS, WEEKDAY_LABELS,
-    ArchiveFile, Database, ImportResult, Version, encode, missing_attachments,
-    parse_duration, parse_hhmm, timestamp, work_files,
+    CREDENTIAL_KEY_FILE, DATABASE_NAME, DOWNLOAD_FORMATS, HISTORY_MODES,
+    INTERVAL_UNITS, NON_NOTIFY_EVENT_KINDS, PBKDF2_ITERATIONS, REVISION_NAME,
+    SCHEDULE_MODES, SCHEMA, SETUP_ALPHABET, SETUP_TOKEN_FILE, UNIT_SECONDS,
+    VISIT_WINDOW_SECONDS, WEEKDAY_LABELS, WORK_SOURCES, ArchiveFile, Database,
+    ImportResult, Version, encode, missing_attachments, parse_duration,
+    parse_hhmm, timestamp, work_files, work_sources,
 )
 from ao3_diff import Difference, Export, WORK_FIELDS, compare_snapshots, field_differences, read_export
 from ao3_http import clear_cookies_file
@@ -128,11 +129,22 @@ class Archive:
     def save_status(self, wid: str, record: dict[str, Any]) -> None:
         self.works.save_status(wid, record)
 
+    def request_capture(self, wid: str) -> bool:
+        return self.works.request_capture(wid)
+
+    def history_sync_state(self) -> dict[str, Any]:
+        return self.works.history_sync_state()
+
+    def set_history_sync_state(self, state: dict[str, Any]) -> None:
+        self.works.set_history_sync_state(state)
+
     def save_capture(
         self, wid: str, record: dict[str, Any], article: Export | None,
         files: dict[str, tuple[str, bytes]],
+        *,
+        quiet_event: bool = False,
     ) -> tuple[dict[str, Any], str]:
-        return self.works.save_capture(wid, record, article, files, differ=compare_snapshots)
+        return self.works.save_capture(wid, record, article, files, differ=compare_snapshots, quiet_event=quiet_event)
 
     def read_article(self, wid: str, vid: int) -> tuple[Version, Export] | None:
         return self.works.read_article(wid, vid)
@@ -386,6 +398,6 @@ def import_legacy(archive: Archive, source: Path) -> ImportResult:
             raise ValueError("本库已完成迁移，旧库后来发生了变化。需要重新迁移时请使用新的空目录")
         if not imported:
             db.execute("INSERT INTO settings VALUES ('legacy_fingerprint', ?)", (digest,))
-            last = db.execute("SELECT coalesce(max(id), 0) FROM events WHERE kind!='file'").fetchone()[0]
+            last = db.execute("SELECT coalesce(max(id), 0) FROM events WHERE kind NOT IN ('file', 'history')").fetchone()[0]
             db.execute("UPDATE readers SET baseline=?, last_overview=?, since=?", (last, last, last))
     return ImportResult(len(works), captured_files, captured_bytes, imported is not None, tuple(missing))

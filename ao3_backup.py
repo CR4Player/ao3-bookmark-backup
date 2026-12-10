@@ -115,6 +115,7 @@ from ao3_scraper import (
     merge_blurb_metadata,
     next_run_at,
     parse_blurbs,
+    parse_history_page,
     parse_page,
     record_change,
     resolve_download_path,
@@ -128,7 +129,9 @@ from ao3_store import (
     BACKUP_ACTIONS,
     BACKUP_LOG,
     DOWNLOAD_FORMATS,
+    HISTORY_MODES,
     REVISION_NAME,
+    WORK_SOURCES,
     Archive,
     BackupSettings,
     compute_next_runs,
@@ -140,6 +143,7 @@ from ao3_store import (
     schedule_label,
     snapshot,
     work_files,
+    work_sources,
 )
 
 

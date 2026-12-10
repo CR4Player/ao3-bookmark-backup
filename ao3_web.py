@@ -30,10 +30,11 @@ from ao3_content import Fragment, reading_html
 from ao3_diff import Difference, Export, chapter_heading, field_differences
 from ao3_http import verify_login_and_save_cookies
 from ao3_store import (
-    ANCHOR_MODES, AO3_AUTH_MODES, BACKUP_ACTIONS, BACKUP_LOG, INTERVAL_UNITS,
-    SCHEDULE_MODES, UNIT_SECONDS, WEEKDAY_LABELS, Archive, BackupSettings,
-    DOWNLOAD_FORMATS, Version, compute_next_runs, missing_attachments,
-    parse_duration, parse_hhmm, resolve_schedule, schedule_label,
+    ANCHOR_MODES, AO3_AUTH_MODES, BACKUP_ACTIONS, BACKUP_LOG, HISTORY_MODES,
+    INTERVAL_UNITS, SCHEDULE_MODES, UNIT_SECONDS, WEEKDAY_LABELS, WORK_SOURCES,
+    Archive, BackupSettings, DOWNLOAD_FORMATS, Version, compute_next_runs,
+    missing_attachments, parse_duration, parse_hhmm, resolve_schedule,
+    schedule_label, work_sources,
 )
 
 
@@ -45,12 +46,19 @@ PER_PAGE = 40
 VIEWS = {"all": "全部作品", "since": "访问后更新", "unread": "未读更新", "failed": "抓取问题"}
 SORTS = {
     "event": "最近变更",
+    "visited": "最近阅读",
     "ao3": "AO3 更新时间",
     "captured": "备份时间",
     "words": "字数最多",
     "title": "作品标题",
 }
-KINDS = {"new": "首次备份", "updated": "作品更新", "metadata": "资料变更", "file": "备份文件变化"}
+KINDS = {
+    "new": "首次备份",
+    "updated": "作品更新",
+    "metadata": "资料变更",
+    "file": "备份文件变化",
+    "history": "历史归档",
+}
 TAG_GROUPS = {
     "原作": "fandoms", "关系标签": "relationships", "角色标签": "characters",
     "附加标签": "freeforms", "分级": "rating", "警告": "warnings", "分类": "categories",
@@ -74,6 +82,8 @@ BACKUP_NOTICES = {
     "pending": "已有相同任务在排队或执行。",
     "saved": "抓取设置已保存。",
     "seen": "已将当前变更标为已查看。",
+    "capture_queued": "已将该作品加入全文抓取队列，备份进程空闲时将自动下载。",
+    "capture_pending": "全文抓取任务已在排队或执行中。",
 }
 
 
@@ -106,7 +116,8 @@ def date_label(value: int | str | None) -> str:
 
 def overview_query(
     view: str, q: str = "", sort: str = "event", *, author: str = "", tag: str = "",
-    wip: bool | str = False, noted: bool | str = False, page: int | str = 1,
+    wip: bool | str = False, noted: bool | str = False, source: str = "",
+    later: bool | str = False, page: int | str = 1,
 ) -> dict[str, str]:
     query = {"view": view, "q": q, "sort": sort}
     if author:
@@ -117,6 +128,10 @@ def overview_query(
         query["wip"] = "1"
     if noted is True or noted == "1":
         query["noted"] = "1"
+    if source in WORK_SOURCES:
+        query["source"] = source
+    if later is True or later == "1":
+        query["later"] = "1"
     page_num = page if isinstance(page, int) else (int(page) if isinstance(page, str) and page.isdigit() else 1)
     if page_num > 1:
         query["page"] = str(page_num)
@@ -125,10 +140,12 @@ def overview_query(
 
 def home_url(
     view: str, q: str = "", sort: str = "event", *, author: str = "", tag: str = "",
-    wip: bool | str = False, noted: bool | str = False, page: int | str = 1,
+    wip: bool | str = False, noted: bool | str = False, source: str = "",
+    later: bool | str = False, page: int | str = 1,
 ) -> str:
     return "/?" + urlencode(overview_query(
-        view, q, sort, author=author, tag=tag, wip=wip, noted=noted, page=page,
+        view, q, sort, author=author, tag=tag, wip=wip, noted=noted,
+        source=source, later=later, page=page,
     ))
 
 
@@ -423,6 +440,35 @@ def submitted_settings(fields: dict[str, object], *, base: BackupSettings | None
         if not 5 <= timeout <= 600:
             raise ValueError("请求超时时间应在 5 至 600 秒之间")
 
+    sync_history = prior.sync_history
+    if "history_present" in fields:
+        sync_history = _field_first(fields, "sync_history", "") == "1"
+
+    history_mode = prior.history_mode if prior.history_mode in HISTORY_MODES else "metadata"
+    if "history_mode" in fields:
+        raw_hmode = _field_first(fields, "history_mode", "metadata").strip()
+        if raw_hmode not in HISTORY_MODES:
+            raise ValueError("请选择有效的阅读历史抓取方式")
+        history_mode = raw_hmode
+
+    history_max_pages = prior.history_max_pages
+    if "history_max_pages" in fields:
+        try:
+            history_max_pages = int(_field_first(fields, "history_max_pages", "200"))
+        except ValueError as exc:
+            raise ValueError("历史最大翻页数应为整数") from exc
+        if not 1 <= history_max_pages <= 5000:
+            raise ValueError("历史最大翻页数应在 1 至 5000 之间")
+
+    history_stop_idle = prior.history_stop_after_idle_pages
+    if "history_stop_after_idle_pages" in fields:
+        try:
+            history_stop_idle = int(_field_first(fields, "history_stop_after_idle_pages", "3"))
+        except ValueError as exc:
+            raise ValueError("历史无更新停止页数应为非负整数") from exc
+        if not 0 <= history_stop_idle <= 500:
+            raise ValueError("历史无更新停止页数应在 0 至 500 之间")
+
     if "schedule_mode" not in fields:
         hour, minute = parse_hhmm(_field_first(fields, "run_at", ""))
         interval = parse_duration(_field_first(fields, "interval", "").strip())
@@ -444,6 +490,10 @@ def submitted_settings(fields: dict[str, object], *, base: BackupSettings | None
             max_pages=max_pages,
             timeout=timeout,
             prefer_ipv4=prefer_ipv4_opt,
+            sync_history=sync_history,
+            history_mode=history_mode,
+            history_max_pages=history_max_pages,
+            history_stop_after_idle_pages=history_stop_idle,
         )
 
     mode = _field_first(fields, "schedule_mode").strip()
@@ -541,6 +591,10 @@ def submitted_settings(fields: dict[str, object], *, base: BackupSettings | None
         max_pages=max_pages,
         timeout=timeout,
         prefer_ipv4=prefer_ipv4_opt,
+        sync_history=sync_history,
+        history_mode=history_mode,
+        history_max_pages=history_max_pages,
+        history_stop_after_idle_pages=history_stop_idle,
     )
 
 
@@ -690,6 +744,19 @@ def _schedule_form_html(
     stop_idle_str = _field_first(vals, "stop_after_idle_pages", str(settings.stop_after_idle_pages))
     max_pages_str = _field_first(vals, "max_pages", str(settings.max_pages))
     timeout_str = _field_first(vals, "timeout", str(settings.timeout))
+    if "history_present" in vals:
+        sync_history_checked = _field_first(vals, "sync_history", "") == "1"
+    else:
+        sync_history_checked = settings.sync_history
+    history_mode_val = _field_first(vals, "history_mode", settings.history_mode)
+    if history_mode_val not in HISTORY_MODES:
+        history_mode_val = "metadata"
+    history_max_pages_str = _field_first(vals, "history_max_pages", str(settings.history_max_pages))
+    history_stop_idle_str = _field_first(vals, "history_stop_after_idle_pages", str(settings.history_stop_after_idle_pages))
+    creds_status = archive.ao3_credentials_status()
+    has_ao3_auth = creds_status["auth_mode"] in ("encrypted", "cookie") or bool(
+        os.environ.get("AO3_USER", "").strip() and os.environ.get("AO3_PASSWORD", "")
+    )
 
     mode_buttons = "".join(
         f'<label class="schedule-mode-pill"><input type="radio" name="schedule_mode" value="{key}"'
@@ -746,9 +813,23 @@ def _schedule_form_html(
             pass
         preview_text = format_preview_runs(preview_settings)
 
+    history_mode_buttons = "".join(
+        f'<label class="schedule-mode-pill"><input type="radio" name="history_mode" value="{key}"'
+        f'{" checked" if history_mode_val == key else ""}><span>{label}</span></label>'
+        for key, label in (
+            ("metadata", "仅索引元数据（推荐，极速检索）"),
+            ("full", "同步完整正文（离线阅读，篇数多时耗时较长）"),
+        )
+    )
+    history_auth_warn = (
+        '<small class="warning">历史记录为 AO3 私有页面，当前未配置登录凭据；请先前往 <a class="text-link" href="/account">账号安全</a> 登录 AO3。</small>'
+        if not has_ao3_auth
+        else '<small>将从当前登录的 AO3 账号同步阅读历史；不会触发未读更新角标</small>'
+    )
     return f"""<form class="backup-form" id="backup-settings-form" method="post" action="{escape(post_action)}">{proof_field}
   <input type="hidden" name="formats_present" value="1">
   <input type="hidden" name="advanced_present" value="1">
+  <input type="hidden" name="history_present" value="1">
   <div class="settings-groups">
     <fieldset class="settings-group is-wide">
       <legend>目标与附件</legend>
@@ -761,6 +842,18 @@ def _schedule_form_html(
           <span class="field-label">额外下载官方附件格式</span>
           <div class="format-chips" role="group" aria-label="附件格式">{format_chips}</div>
           <small>全不选时仅保存可在线阅读、版本对比及导出 Markdown/JSON 的正文数据</small>
+        </div>
+      </div>
+    </fieldset>
+    <fieldset class="settings-group is-wide">
+      <legend>阅读历史同步</legend>
+      <div class="history-settings-stack">
+        <label class="inline-check"><input type="checkbox" name="sync_history" id="backup-sync-history" value="1"{' checked' if sync_history_checked else ''}><span>连同备份 AO3 阅读历史（History）</span></label>
+        {history_auth_warn}
+        <div class="history-mode-wrap" id="backup-history-options"{' hidden' if not sync_history_checked else ''}>
+          <span class="field-label">历史记录抓取方式</span>
+          <div class="schedule-modes history-mode-radios" role="radiogroup" aria-label="阅读历史抓取方式">{history_mode_buttons}</div>
+          <small>「仅索引元数据」直接写入标题、作者、CP、角色、标签、简介及阅读日期供本地秒搜，需要看正文时可在作品页点击「抓取正文到本地」。</small>
         </div>
       </div>
     </fieldset>
@@ -832,6 +925,16 @@ def _schedule_form_html(
           <label><span class="field-label">单次请求超时</span>
             <span class="input-unit"><input type="number" name="timeout" value="{escape(timeout_str)}" min="5" max="600" required><span>秒</span></span>
             <small>默认 60 秒</small>
+          </label>
+        </div>
+        <div class="settings-fields is-three">
+          <label><span class="field-label">历史最大翻页数</span>
+            <span class="input-unit"><input type="number" name="history_max_pages" value="{escape(history_max_pages_str)}" min="1" max="5000" required><span>页</span></span>
+            <small>每页 20 条阅读历史</small>
+          </label>
+          <label><span class="field-label">历史无更新停止</span>
+            <span class="input-unit"><input type="number" name="history_stop_after_idle_pages" value="{escape(history_stop_idle_str)}" min="0" max="500" required><span>页</span></span>
+            <small>首次全量后增量早停（0=全扫）</small>
           </label>
         </div>
         <div class="advanced-checks">
@@ -981,9 +1084,27 @@ def _pagination_html(context: dict[str, str], page_num: int, total_pages: int) -
     return f'<nav class="pagination" aria-label="作品分页">{"".join(items)}</nav>'
 
 
+def _history_summary_parts(record: dict) -> list[str]:
+    parts: list[str] = []
+    visited = str(record.get("history_last_visited_date") or record.get("history_last_visited") or "").strip()
+    if visited:
+        parts.append(f"最近阅读 {visited}")
+    cnt = record.get("history_visit_count")
+    if isinstance(cnt, int) and cnt > 0:
+        parts.append(f"读过 {cnt} 次")
+    if record.get("history_marked_for_later"):
+        parts.append("稍后再看")
+    status = record.get("history_status")
+    if status == "update_available":
+        parts.append("AO3 有更新")
+    elif status == "minor_edits":
+        parts.append("AO3 有微调")
+    return parts
+
+
 def overview_html(
     archive: Archive, reader: dict, view: str, q: str, sort: str, *, author: str = "", tag: str = "",
-    wip: bool = False, noted: bool = False, page_num: int = 1,
+    wip: bool = False, noted: bool = False, source: str = "", later: bool = False, page_num: int = 1,
     notice: str = "", backup_error: str = "", backup_values: dict[str, object] | None = None,
 ) -> str:
     scheduler, settings, active_jobs, last = archive.backup_dashboard()
@@ -991,6 +1112,7 @@ def overview_html(
     rows = []
     words = q.casefold().split()
     author_key, tag_key = author.casefold(), tag.casefold()
+    source_filter = source if source in WORK_SOURCES else ""
     for row in archive.overview(reader):
         record, fields = row["record"], row["article_fields"]
         title = work_title(row["id"], record, " / ".join(names(fields.get("标题"))))
@@ -1002,6 +1124,10 @@ def overview_html(
         bm_tags = names(record.get("bookmark_tags"))
         bm_notes = str(record.get("bookmark_notes") or "").strip()
         is_noted = bool(bm_tags or bm_notes)
+        sources = work_sources(record)
+        in_bookmark = "bookmark" in sources
+        in_history = "history" in sources
+        is_later = bool(record.get("history_marked_for_later"))
         if author_key and (author_key == "anonymous" or all(author_key != name.casefold() for name in authors)):
             continue
         if tag_key and all(tag_key != item.casefold() for item in all_tags):
@@ -1011,48 +1137,93 @@ def overview_html(
         if noted and not is_noted:
             continue
         if words:
-            text = " ".join((row["id"], f"#{row['id']}", title, *authors, *all_tags,
-                             *bm_tags, str(record.get("summary") or ""), bm_notes)).casefold()
+            text = " ".join((
+                row["id"], f"#{row['id']}", title, *authors, *all_tags,
+                *bm_tags, str(record.get("summary") or ""), bm_notes,
+                str(record.get("history_last_visited_date") or ""),
+                str(record.get("history_last_visited") or ""),
+            )).casefold()
             if not all(word in text for word in words):
                 continue
-        row.update(title=title, authors=authors, tags=tags, is_wip=is_wip, is_noted=is_noted,
-                   bm_tags=bm_tags, bm_notes=bm_notes)
+        is_metadata_only = bool(record.get("metadata_only")) and not row["readable_version"] and not record.get("error_count")
+        row.update(
+            title=title, authors=authors, tags=tags, is_wip=is_wip, is_noted=is_noted,
+            bm_tags=bm_tags, bm_notes=bm_notes, sources=sources,
+            in_bookmark=in_bookmark, in_history=in_history, is_later=is_later,
+            is_metadata_only=is_metadata_only,
+        )
         row["unread"] = (row["last_event"] or 0) > row["read_through"]
         row["missing_attachments"] = (missing_attachments(record, configured, row["formats"]) if configured is not None else
                                       record.get("failed_formats") or record.get("missing_current_formats"))
-        row["failed"] = bool(record.get("error_count") or row["missing_attachments"] or row["parse_error"]
-                             or not row["readable_version"] or row["readable_version"] != row["latest_version"])
+        row["failed"] = False if is_metadata_only else bool(
+            record.get("error_count") or row["missing_attachments"] or row["parse_error"]
+            or not row["readable_version"] or row["readable_version"] != row["latest_version"]
+        )
         rows.append(row)
-    counts = {"all": len(rows), "since": sum(bool(r["after_visit"]) for r in rows),
-              "unread": sum(r["unread"] for r in rows), "failed": sum(r["failed"] for r in rows)}
+
+    has_any_history = bool(settings.sync_history or any(r["in_history"] for r in rows))
+    rows_for_counts = [
+        r for r in rows
+        if (not source_filter or source_filter in r["sources"]) and (not later or r["is_later"])
+    ]
+    counts = {"all": len(rows_for_counts), "since": sum(bool(r["after_visit"]) for r in rows_for_counts),
+              "unread": sum(r["unread"] for r in rows_for_counts), "failed": sum(r["failed"] for r in rows_for_counts)}
     if not view:
-        if author or tag or q or wip or noted:
+        if author or tag or q or wip or noted or source_filter or later:
             view = "all"
         else:
             view = "since" if counts["since"] else "unread" if counts["unread"] else "all"
-    context = overview_query(view, q, sort, author=author, tag=tag, wip=wip, noted=noted, page=page_num)
+    context = overview_query(
+        view, q, sort, author=author, tag=tag, wip=wip, noted=noted,
+        source=source_filter, later=later, page=page_num,
+    )
     tabs = []
     for key, label in VIEWS.items():
         current_tab = ' aria-current="page"' if key == view else ""
         url = escape(home_url(**{**context, "view": key, "page": 1}))
         tabs.append(f'<a href="{url}"{current_tab}>{label} <span>{counts[key]}</span></a>')
     view_key = {"since": "after_visit", "unread": "unread", "failed": "failed"}.get(view)
-    view_rows = [row for row in rows if view_key is None or row[view_key]]
+    view_rows_before_source = [row for row in rows if view_key is None or row[view_key]]
+    view_rows = [
+        row for row in view_rows_before_source
+        if (not source_filter or source_filter in row["sources"]) and (not later or row["is_later"])
+    ]
     wip_count = sum(r["is_wip"] for r in view_rows)
     noted_count = sum(r["is_noted"] for r in view_rows)
+    bookmark_src_count = sum(r["in_bookmark"] for r in view_rows_before_source)
+    history_src_count = sum(r["in_history"] for r in view_rows_before_source)
+    later_count = sum(r["is_later"] for r in view_rows_before_source)
     wip_url = escape(home_url(**{**context, "wip": not wip, "page": 1}))
     noted_url = escape(home_url(**{**context, "noted": not noted, "page": 1}))
-    extra_pills = (f'<div class="sub-filters" aria-label="快捷筛选">'
+    source_pills = ""
+    if has_any_history:
+        bm_src_url = escape(home_url(**{**context, "source": "" if source_filter == "bookmark" else "bookmark", "page": 1}))
+        hist_src_url = escape(home_url(**{**context, "source": "" if source_filter == "history" else "history", "page": 1}))
+        source_pills = (
+            f'<a class="filter-chip{" is-active" if source_filter == "bookmark" else ""}" href="{bm_src_url}">仅书签 <span>{bookmark_src_count}</span></a>'
+            f'<a class="filter-chip{" is-active" if source_filter == "history" else ""}" href="{hist_src_url}">阅读历史 <span>{history_src_count}</span></a>'
+        )
+        if later_count > 0 or later:
+            later_url = escape(home_url(**{**context, "later": not later, "page": 1}))
+            source_pills += f'<a class="filter-chip{" is-active" if later else ""}" href="{later_url}">稍后再看 <span>{later_count}</span></a>'
+    extra_pills = (f'<div class="sub-filters" aria-label="快捷筛选">{source_pills}'
                    f'<a class="filter-chip{" is-active" if wip else ""}" href="{wip_url}">连载中 <span>{wip_count}</span></a>'
                    f'<a class="filter-chip{" is-active" if noted else ""}" href="{noted_url}">含书签备注 <span>{noted_count}</span></a>'
                    f'</div>')
     chip_parts = []
     if author:
-        clear_url = escape(home_url(view, q, sort, tag=tag, wip=wip, noted=noted))
+        clear_url = escape(home_url(view, q, sort, tag=tag, wip=wip, noted=noted, source=source_filter, later=later))
         chip_parts.append(f'<span class="active-chip">作者 · <strong>{escape(author)}</strong> <a href="{clear_url}" aria-label="清除作者筛选">×</a></span>')
     if tag:
-        clear_url = escape(home_url(view, q, sort, author=author, wip=wip, noted=noted))
+        clear_url = escape(home_url(view, q, sort, author=author, wip=wip, noted=noted, source=source_filter, later=later))
         chip_parts.append(f'<span class="active-chip">标签 · <strong>{escape(tag)}</strong> <a href="{clear_url}" aria-label="清除标签筛选">×</a></span>')
+    if source_filter:
+        clear_url = escape(home_url(view, q, sort, author=author, tag=tag, wip=wip, noted=noted, later=later))
+        src_label = "仅书签" if source_filter == "bookmark" else "阅读历史"
+        chip_parts.append(f'<span class="active-chip">来源 · <strong>{src_label}</strong> <a href="{clear_url}" aria-label="清除来源筛选">×</a></span>')
+    if later:
+        clear_url = escape(home_url(view, q, sort, author=author, tag=tag, wip=wip, noted=noted, source=source_filter))
+        chip_parts.append(f'<span class="active-chip">稍后再看 <a href="{clear_url}" aria-label="清除稍后再看筛选">×</a></span>')
     if wip:
         chip_parts.append(f'<span class="active-chip">连载中 <a href="{wip_url}" aria-label="清除连载中筛选">×</a></span>')
     if noted:
@@ -1065,6 +1236,15 @@ def overview_html(
     matched = list(view_rows)
     if sort == "title":
         matched.sort(key=lambda row: row["title"].casefold())
+    elif sort == "visited":
+        matched.sort(
+            key=lambda row: (
+                str(row["record"].get("history_last_visited_date") or ""),
+                int(row["record"].get("history_order") or 0),
+                row["last_event"] or 0,
+            ),
+            reverse=True,
+        )
     elif sort == "ao3":
         matched.sort(key=lambda row: row["record"].get("updated_at") or 0, reverse=True)
     elif sort == "words":
@@ -1078,10 +1258,13 @@ def overview_html(
     total_pages = max(1, math.ceil(total_matched / PER_PAGE))
     current_page = max(1, min(page_num, total_pages))
     page_rows = matched[(current_page - 1) * PER_PAGE : current_page * PER_PAGE]
-    page_context = overview_query(view, q, sort, author=author, tag=tag, wip=wip, noted=noted, page=current_page)
+    page_context = overview_query(
+        view, q, sort, author=author, tag=tag, wip=wip, noted=noted,
+        source=source_filter, later=later, page=current_page,
+    )
     rendered = "".join(overview_row(row, page_context) for row in page_rows)
     if not rendered:
-        empty = "没有匹配的作品。" if (author or tag or q or wip or noted) and not view_rows else {
+        empty = "没有匹配的作品。" if (author or tag or q or wip or noted or source_filter or later) and not view_rows else {
             "all": "归档里还没有作品。", "since": "上次访问后没有新变更。",
             "unread": "没有未读更新。", "failed": "没有抓取问题。",
         }[view]
@@ -1110,7 +1293,7 @@ def overview_html(
   </div>
   <form class="search" method="get" action="/">{hidden}
     <label class="sr-only" for="search">搜索作品</label>
-    <input type="search" id="search" name="q" placeholder="搜索 ID、标题、作者、原作、CP、标签或书签备注（回车搜索）…" maxlength="200" value="{escape(q)}">
+    <input type="search" id="search" name="q" placeholder="搜索 ID、标题、作者、原作、CP、角色、标签、简介或书签备注（回车搜索）…" maxlength="200" value="{escape(q)}">
     <label class="sr-only" for="sort">排序方式</label><select id="sort" name="sort" data-auto-submit>{options}</select>
     <button class="button js-hide" type="submit">应用</button>
     <span class="result-count muted">{count_label}</span>
@@ -1184,9 +1367,19 @@ def overview_row(row: dict, context: dict[str, str]) -> str:
                     if bm_tags else "")
         bm_note_html = f'<p class="card-bm-note">{escape(bm_notes)}</p>' if bm_notes else ""
         about_sections.append(f'<div class="card-bookmark">{bm_label}{bm_chips}{bm_note_html}</div>')
+    if row["in_history"]:
+        hist_parts = _history_summary_parts(record)
+        hist_items = []
+        for part in hist_parts:
+            cls = "hist-tag hist-later" if part in ("稍后再看", "AO3 有更新") else "hist-tag"
+            hist_items.append(f'<span class="{cls}">{escape(part)}</span>')
+        if not hist_items:
+            hist_items.append('<span class="hist-tag">已记录</span>')
+        about_sections.append(f'<div class="card-history"><span class="hist-label">阅读历史</span>{"".join(hist_items)}</div>')
     card_about = f'<div class="card-about">{"".join(about_sections)}</div>' if about_sections else ""
 
     unread = '<span class="unread-label"><i></i>未读</span>' if row["unread"] else ""
+    meta_badge = '<span class="meta-only-badge">仅索引</span>' if row["is_metadata_only"] else ""
     labels = row[{"since": "since_labels", "unread": "unread_labels"}.get(view, "labels")]
     changes = "".join(f"<li>{escape(label)}</li>" for label in labels[:2])
     if len(labels) > 2:
@@ -1206,7 +1399,14 @@ def overview_row(row: dict, context: dict[str, str]) -> str:
     reading_action = ""
     attachment = ""
     if not readable:
-        reading_action = '<span class="muted">暂无可读正文</span>'
+        if row["is_metadata_only"]:
+            reading_action = (
+                '<span class="muted">等待抓全文…</span>'
+                if record.get("capture_requested")
+                else f'<a class="action-link" href="{versions_url}">查看资料</a>'
+            )
+        else:
+            reading_action = '<span class="muted">暂无可读正文</span>'
         if row["formats"] and latest:
             attachment = download_menu(wid, latest, has_article=False, formats=row["formats"], compact=True)
     elif readable != latest:
@@ -1231,7 +1431,7 @@ def overview_row(row: dict, context: dict[str, str]) -> str:
     return f"""<li class="{row_cls}">
 <div class="row-head">
   <div class="row-title-group">{rating_badge}<h2 class="row-title"><a href="{title_url}">{title}</a></h2>{byline}</div>
-  <div class="row-head-right">{unread}{kind_line}{badge}{failure}{chapter_count}{word_count}</div>
+  <div class="row-head-right">{unread}{meta_badge}{kind_line}{badge}{failure}{chapter_count}{word_count}</div>
 </div>
 {card_body}
 <div class="work-footer">
@@ -1392,9 +1592,10 @@ def work_html(archive: Archive, reader: dict, wid: str, params: dict[str, str]) 
         params.get("view", "all"), params.get("q", ""), params.get("sort", "event"),
         author=params.get("author", ""), tag=params.get("tag", ""),
         wip=params.get("wip") == "1", noted=params.get("noted") == "1",
+        source=params.get("source", ""), later=params.get("later") == "1",
         page=positive_id(params.get("page", "")) or 1,
     )
-    latest = next((event for event in events if event["kind"] != "file"), None)
+    latest = next((event for event in events if event["kind"] not in {"file", "history"}), None)
     unread = latest is not None and latest["id"] > seen
     order = list(versions)
     newest = order[-1] if order else 0
@@ -1430,11 +1631,15 @@ def work_html(archive: Archive, reader: dict, wid: str, params: dict[str, str]) 
     tags_box = (f'<details class="about dossier-pane" open><summary>作品标签</summary>{tags_html}</details>'
                 if tags_html else "")
 
+    in_history = "history" in work_sources(record)
+    hist_summary = " · ".join(_history_summary_parts(record)) if in_history else ""
     description = "".join(f'<section><h3>{label}</h3><p>{escape(value)}</p></section>'
                           for label, value in (("简介", record.get("summary") or ""),
                                                ("书签标签", " · ".join(record.get("bookmark_tags") or [])),
-                                               ("书签备注", record.get("bookmark_notes") or "")) if value)
-    about = (f'<details class="about dossier-pane" open><summary>简介和书签</summary>{description}</details>'
+                                               ("书签备注", record.get("bookmark_notes") or ""),
+                                               ("阅读历史", hist_summary)) if value)
+    about_title = "简介、书签与阅读历史" if in_history else "简介和书签"
+    about = (f'<details class="about dossier-pane" open><summary>{about_title}</summary>{description}</details>'
              if description else "")
     error = record.get("last_error")
     if not error and record.get("failed_formats"):
@@ -1461,8 +1666,18 @@ def work_html(archive: Archive, reader: dict, wid: str, params: dict[str, str]) 
             menu = download_menu(wid, versions[newest].id, has_article=False, formats=versions[newest].files.keys())
             if menu:
                 header_actions.append(menu)
-        if newest:
             error_html += '<p class="notice muted">暂无可读正文。</p>'
+        elif record.get("metadata_only"):
+            if record.get("capture_requested") or params.get("backup") in {"capture_queued", "capture_pending"}:
+                notice_key = params.get("backup") if params.get("backup") in BACKUP_NOTICES else "capture_pending"
+                error_html += f'<p class="notice is-info">{BACKUP_NOTICES[notice_key]}</p>'
+            else:
+                cap_action = escape(with_query(f"/works/{wid}/capture", back))
+                header_actions.append(
+                    f'<form method="post" action="{cap_action}" class="read-form">'
+                    f'{hidden_fields({"proof": l_proof})}'
+                    '<button class="button primary" type="submit">抓取正文到本地</button></form>'
+                )
     if status:
         header_actions.append(status)
     header_actions.append(f'<a class="button" href="https://archiveofourown.org/works/{wid}" rel="noreferrer" target="_blank">AO3 原页 ↗</a>')
@@ -1484,9 +1699,14 @@ def work_html(archive: Archive, reader: dict, wid: str, params: dict[str, str]) 
 </section>"""
 
     if not order:
-        return 200, page(title, heading + '<p class="empty">还没有成功保存的版本。</p>', detail=True, logout_proof=l_proof)
+        empty_msg = (
+            "此作品来自 AO3 阅读历史，当前仅索引了元数据用于本地检索；点击上方「抓取正文到本地」即可按需下载完整正文。"
+            if record.get("metadata_only")
+            else "还没有成功保存的版本。"
+        )
+        return 200, page(title, heading + f'<p class="empty">{empty_msg}</p>', detail=True, logout_proof=l_proof)
 
-    seen_vid = next((e["version_id"] for e in events if e["kind"] != "file"
+    seen_vid = next((e["version_id"] for e in events if e["kind"] not in {"file", "history"}
                      and e["id"] <= seen and e["version_id"] in versions), None)
     current_vid = latest["version_id"] if unread and latest["version_id"] in versions else newest
     recent_pair = (seen_vid, current_vid) if seen_vid and seen_vid < current_vid else None
@@ -1565,7 +1785,7 @@ def work_html(archive: Archive, reader: dict, wid: str, params: dict[str, str]) 
         labels = json.loads(event["labels"]) if event else []
         kind = KINDS.get(event["kind"], "") if event else "留存版本"
         labels_html = "".join(f"<li>{escape(label)}</li>" for label in labels)
-        is_unread = event and event["kind"] != "file" and event["id"] > seen
+        is_unread = event and event["kind"] not in {"file", "history"} and event["id"] > seen
         mark = '<span class="unread-label"><i></i>未读</span>' if is_unread else ""
         issue = f'<p class="warning">{escape(version.parse_error)}</p>' if version.parse_error else ""
         pair = compare_url(wid, order[index - 1], vid, back) if index else ""
@@ -1581,7 +1801,7 @@ def work_html(archive: Archive, reader: dict, wid: str, params: dict[str, str]) 
         if event["version_id"] is None:
             changes = field_differences(json.loads(event["legacy_changes"]))
             history = "".join(render_diff(change) for change in changes)
-            historical.append(f'<li class="v-node"><strong>{KINDS[event["kind"]]}</strong> · {date_label(event["happened_at"])}'
+            historical.append(f'<li class="v-node"><strong>{KINDS.get(event["kind"], event["kind"])}</strong> · {date_label(event["happened_at"])}'
                               f'<p class="muted">旧库仅留存变更记录</p>{history}</li>')
     old_history = (f'<details><summary>旧库的资料变更记录</summary><ol class="timeline">{"".join(historical)}</ol></details>'
                    if historical else "")
@@ -2386,8 +2606,14 @@ def serve(
             sort = sort if sort in SORTS else "event"
             author, tag = query.get("author", "").strip(), query.get("tag", "").strip()
             wip, noted = query.get("wip") == "1", query.get("noted") == "1"
+            source_q = query.get("source", "").strip()
+            source_val = source_q if source_q in WORK_SOURCES else ""
+            later_val = query.get("later") == "1"
             page_num = positive_id(query.get("page", "")) or 1
-            back = overview_query(view or "all", q, sort, author=author, tag=tag, wip=wip, noted=noted, page=page_num)
+            back = overview_query(
+                view or "all", q, sort, author=author, tag=tag, wip=wip, noted=noted,
+                source=source_val, later=later_val, page=page_num,
+            )
             latest_match = re.fullmatch(r"/works/([0-9]+)/latest", path)
             if latest_match:
                 wid = latest_match[1]
@@ -2458,14 +2684,17 @@ def serve(
             if path != "/" and not work_match:
                 self.respond(404, page("未找到页面", '<p class="empty">未找到页面或文件。</p>'))
                 return
-            visit = path == "/" and not (view or q or author or tag or wip or noted or query.get("page"))
+            visit = path == "/" and not (view or q or author or tag or wip or noted or source_val or later_val or query.get("page"))
             reader, headers = self.reader_context(visit=visit)
             if work_match:
                 status, html = work_html(archive, reader, work_match[1], {**query, **back})
                 self.respond(status, html, headers=headers)
             else:
-                html = overview_html(archive, reader, view, q, sort, author=author, tag=tag,
-                                     wip=wip, noted=noted, page_num=page_num, notice=query.get("backup", ""))
+                html = overview_html(
+                    archive, reader, view, q, sort, author=author, tag=tag,
+                    wip=wip, noted=noted, source=source_val, later=later_val,
+                    page_num=page_num, notice=query.get("backup", ""),
+                )
                 self.respond(200, html, headers=headers, policy=DASHBOARD_POLICY)
 
         def _is_fetch(self) -> bool:
@@ -2482,13 +2711,14 @@ def serve(
             try:
                 target = urlsplit(self.path)
                 match = re.fullmatch(r"/works/([0-9]+)/read", target.path)
+                capture_match = re.fullmatch(r"/works/([0-9]+)/capture", target.path)
                 length = positive_id(self.headers.get("Content-Length", ""))
                 allowed_paths = {
                     "/setup", "/login", "/logout", "/account",
                     "/account/ao3-logout", "/account/credentials/cancel",
                     "/schedule", "/backup", "/overview/seen",
                 }
-                if not (match or target.path in allowed_paths) or not 0 < length <= 4096:
+                if not (match or capture_match or target.path in allowed_paths) or not 0 < length <= 4096:
                     if is_fetch:
                         self.respond_json(400, {"state": "failed", "tone": "error", "message": "请求参数无效"})
                     else:
@@ -2496,7 +2726,7 @@ def serve(
                     return
                 try:
                     fields = parse_qs(self.rfile.read(length).decode("utf-8", "replace"),
-                                      keep_blank_values=True, max_num_fields=48)
+                                      keep_blank_values=True, max_num_fields=64)
                 except ValueError:
                     if is_fetch:
                         self.respond_json(400, {"state": "failed", "tone": "error", "message": "请求体解析失败"})
@@ -2602,6 +2832,23 @@ def serve(
                 if target.path == "/overview/seen":
                     self.post_overview_seen(rid, target.query, flat_fields)
                     return
+                if capture_match:
+                    token = flat_fields.get("proof", "")
+                    if not re.fullmatch("[0-9a-f]{64}", token) or not hmac.compare_digest(
+                        token.encode("utf-8"), backup_proof(rid).encode("utf-8")
+                    ):
+                        self.respond(403, "请从作品页提交抓取请求", "text/plain; charset=utf-8")
+                        return
+                    wid = capture_match[1]
+                    if not archive.request_capture(wid):
+                        self.respond(404, "找不到这篇作品", "text/plain; charset=utf-8")
+                        return
+                    queued = archive.queue_backup("retry")
+                    back = self._overview_back(target.query)
+                    self.respond(303, "", headers={
+                        "Location": with_query(f"/works/{wid}", {**back, "backup": "capture_queued" if queued else "capture_pending"}),
+                    })
+                    return
                 seq = positive_id(fields.get("through", [""])[0])
                 token = fields.get("proof", [""])[0]
                 if not seq or not re.fullmatch("[0-9a-f]{64}", token) or not hmac.compare_digest(
@@ -2610,8 +2857,7 @@ def serve(
                     self.respond(403, "请从作品页提交已读状态", "text/plain; charset=utf-8")
                     return
                 if archive.mark_read(rid, match[1], seq):
-                    query = {key: values[0] for key, values in parse_qs(target.query).items()
-                             if key in {"view", "q", "sort", "author", "tag", "wip", "noted", "page"}}
+                    query = self._overview_back(target.query)
                     self.respond(303, "", headers={"Location": with_query(f"/works/{match[1]}", query)})
                 else:
                     self.respond(404, "找不到更新记录", "text/plain; charset=utf-8")
@@ -2776,7 +3022,7 @@ def serve(
 
         def _overview_back(self, query: str) -> dict[str, str]:
             return {key: values[0] for key, values in parse_qs(query).items()
-                    if key in {"view", "q", "sort", "author", "tag", "wip", "noted", "page"}}
+                    if key in {"view", "q", "sort", "author", "tag", "wip", "noted", "source", "later", "page"}}
 
         def post_overview_seen(self, rid: str, query: str, fields: dict[str, str]) -> None:
             token = fields.get("proof", "")
@@ -2851,6 +3097,7 @@ def serve(
                     archive, reader, view, back.get("q", ""), sort,
                     author=back.get("author", ""), tag=back.get("tag", ""),
                     wip=back.get("wip") == "1", noted=back.get("noted") == "1",
+                    source=back.get("source", ""), later=back.get("later") == "1",
                     page_num=positive_id(back.get("page", "")) or 1,
                     backup_error=str(exc), backup_values=fields,
                 )
