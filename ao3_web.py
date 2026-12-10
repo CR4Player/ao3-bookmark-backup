@@ -44,6 +44,7 @@ SESSION_COOKIE = "ao3_archive_session"
 CSRF_COOKIE = "ao3_web_csrf"
 PER_PAGE = 40
 VIEWS = {"all": "全部作品", "since": "访问后更新", "unread": "未读更新", "failed": "抓取问题"}
+SOURCE_FILTERS = ("bookmark", "history", "history_only")
 SORTS = {
     "event": "最近变更",
     "visited": "最近阅读",
@@ -128,7 +129,7 @@ def overview_query(
         query["wip"] = "1"
     if noted is True or noted == "1":
         query["noted"] = "1"
-    if source in WORK_SOURCES:
+    if source in SOURCE_FILTERS:
         query["source"] = source
     if later is True or later == "1":
         query["later"] = "1"
@@ -1102,6 +1103,14 @@ def _history_summary_parts(record: dict) -> list[str]:
     return parts
 
 
+def _matches_source(sources: list[str], source_filter: str) -> bool:
+    if not source_filter:
+        return True
+    if source_filter == "history_only":
+        return "history" in sources and "bookmark" not in sources
+    return source_filter in sources
+
+
 def overview_html(
     archive: Archive, reader: dict, view: str, q: str, sort: str, *, author: str = "", tag: str = "",
     wip: bool = False, noted: bool = False, source: str = "", later: bool = False, page_num: int = 1,
@@ -1112,7 +1121,7 @@ def overview_html(
     rows = []
     words = q.casefold().split()
     author_key, tag_key = author.casefold(), tag.casefold()
-    source_filter = source if source in WORK_SOURCES else ""
+    source_filter = source if source in SOURCE_FILTERS else ""
     for row in archive.overview(reader):
         record, fields = row["record"], row["article_fields"]
         title = work_title(row["id"], record, " / ".join(names(fields.get("标题"))))
@@ -1164,7 +1173,7 @@ def overview_html(
     has_any_history = bool(settings.sync_history or any(r["in_history"] for r in rows))
     rows_for_counts = [
         r for r in rows
-        if (not source_filter or source_filter in r["sources"]) and (not later or r["is_later"])
+        if _matches_source(r["sources"], source_filter) and (not later or r["is_later"])
     ]
     counts = {"all": len(rows_for_counts), "since": sum(bool(r["after_visit"]) for r in rows_for_counts),
               "unread": sum(r["unread"] for r in rows_for_counts), "failed": sum(r["failed"] for r in rows_for_counts)}
@@ -1186,12 +1195,13 @@ def overview_html(
     view_rows_before_source = [row for row in rows if view_key is None or row[view_key]]
     view_rows = [
         row for row in view_rows_before_source
-        if (not source_filter or source_filter in row["sources"]) and (not later or row["is_later"])
+        if _matches_source(row["sources"], source_filter) and (not later or row["is_later"])
     ]
     wip_count = sum(r["is_wip"] for r in view_rows)
     noted_count = sum(r["is_noted"] for r in view_rows)
     bookmark_src_count = sum(r["in_bookmark"] for r in view_rows_before_source)
     history_src_count = sum(r["in_history"] for r in view_rows_before_source)
+    history_only_count = sum(r["in_history"] and not r["in_bookmark"] for r in view_rows_before_source)
     later_count = sum(r["is_later"] for r in view_rows_before_source)
     wip_url = escape(home_url(**{**context, "wip": not wip, "page": 1}))
     noted_url = escape(home_url(**{**context, "noted": not noted, "page": 1}))
@@ -1199,10 +1209,13 @@ def overview_html(
     if has_any_history:
         bm_src_url = escape(home_url(**{**context, "source": "" if source_filter == "bookmark" else "bookmark", "page": 1}))
         hist_src_url = escape(home_url(**{**context, "source": "" if source_filter == "history" else "history", "page": 1}))
+        hist_only_url = escape(home_url(**{**context, "source": "" if source_filter == "history_only" else "history_only", "page": 1}))
         source_pills = (
-            f'<a class="filter-chip{" is-active" if source_filter == "bookmark" else ""}" href="{bm_src_url}">仅书签 <span>{bookmark_src_count}</span></a>'
+            f'<a class="filter-chip{" is-active" if source_filter == "bookmark" else ""}" href="{bm_src_url}">书签 <span>{bookmark_src_count}</span></a>'
             f'<a class="filter-chip{" is-active" if source_filter == "history" else ""}" href="{hist_src_url}">阅读历史 <span>{history_src_count}</span></a>'
         )
+        if history_only_count > 0 or source_filter == "history_only":
+            source_pills += f'<a class="filter-chip{" is-active" if source_filter == "history_only" else ""}" href="{hist_only_url}">仅历史 <span>{history_only_count}</span></a>'
         if later_count > 0 or later:
             later_url = escape(home_url(**{**context, "later": not later, "page": 1}))
             source_pills += f'<a class="filter-chip{" is-active" if later else ""}" href="{later_url}">稍后再看 <span>{later_count}</span></a>'
@@ -1219,7 +1232,7 @@ def overview_html(
         chip_parts.append(f'<span class="active-chip">标签 · <strong>{escape(tag)}</strong> <a href="{clear_url}" aria-label="清除标签筛选">×</a></span>')
     if source_filter:
         clear_url = escape(home_url(view, q, sort, author=author, tag=tag, wip=wip, noted=noted, later=later))
-        src_label = "仅书签" if source_filter == "bookmark" else "阅读历史"
+        src_label = {"bookmark": "书签", "history": "阅读历史", "history_only": "仅历史"}[source_filter]
         chip_parts.append(f'<span class="active-chip">来源 · <strong>{src_label}</strong> <a href="{clear_url}" aria-label="清除来源筛选">×</a></span>')
     if later:
         clear_url = escape(home_url(view, q, sort, author=author, tag=tag, wip=wip, noted=noted, source=source_filter))
@@ -1262,7 +1275,7 @@ def overview_html(
         view, q, sort, author=author, tag=tag, wip=wip, noted=noted,
         source=source_filter, later=later, page=current_page,
     )
-    rendered = "".join(overview_row(row, page_context) for row in page_rows)
+    rendered = "".join(overview_row(row, page_context, show_source_badge=has_any_history) for row in page_rows)
     if not rendered:
         empty = "没有匹配的作品。" if (author or tag or q or wip or noted or source_filter or later) and not view_rows else {
             "all": "归档里还没有作品。", "since": "上次访问后没有新变更。",
@@ -1329,7 +1342,7 @@ def overview_html(
 <ul class="work-list" role="list">{rendered}</ul>{pagination}</section>""", dashboard=True, active_nav="overview", logout_proof=backup_proof(reader["id"]))
 
 
-def overview_row(row: dict, context: dict[str, str]) -> str:
+def overview_row(row: dict, context: dict[str, str], *, show_source_badge: bool = False) -> str:
     wid, record = row["id"], row["record"]
     view, sort = context["view"], context["sort"]
     versions_url = escape(with_query(f"/works/{wid}", context))
@@ -1379,6 +1392,12 @@ def overview_row(row: dict, context: dict[str, str]) -> str:
     card_about = f'<div class="card-about">{"".join(about_sections)}</div>' if about_sections else ""
 
     unread = '<span class="unread-label"><i></i>未读</span>' if row["unread"] else ""
+    source_badge = ""
+    if show_source_badge:
+        if row["in_bookmark"]:
+            source_badge = '<span class="source-badge is-bookmark">书签</span>'
+        elif row["in_history"]:
+            source_badge = '<span class="source-badge is-history">仅历史</span>'
     meta_badge = '<span class="meta-only-badge">仅索引</span>' if row["is_metadata_only"] else ""
     labels = row[{"since": "since_labels", "unread": "unread_labels"}.get(view, "labels")]
     changes = "".join(f"<li>{escape(label)}</li>" for label in labels[:2])
@@ -1431,7 +1450,7 @@ def overview_row(row: dict, context: dict[str, str]) -> str:
     return f"""<li class="{row_cls}">
 <div class="row-head">
   <div class="row-title-group">{rating_badge}<h2 class="row-title"><a href="{title_url}">{title}</a></h2>{byline}</div>
-  <div class="row-head-right">{unread}{meta_badge}{kind_line}{badge}{failure}{chapter_count}{word_count}</div>
+  <div class="row-head-right">{unread}{source_badge}{meta_badge}{kind_line}{badge}{failure}{chapter_count}{word_count}</div>
 </div>
 {card_body}
 <div class="work-footer">
@@ -1860,20 +1879,12 @@ def article_html(
 
     chapters = []
     for index, chapter in enumerate(article.chapters, 1):
-        nav_links = []
-        if total_chapters > 1:
-            if index > 1:
-                nav_links.append(f'<a class="text-link" href="#chapter_{index - 1}">← 上一章</a>')
-            nav_links.append('<a class="text-link toc-jump" href="#toc">目录</a>')
-            if index < total_chapters:
-                nav_links.append(f'<a class="text-link" href="#chapter_{index + 1}">下一章 →</a>')
-        chapter_nav = f'<nav class="chapter-nav" aria-label="章节切换">{"".join(nav_links)}</nav>' if nav_links else ""
         step_label = f'<small class="chapter-step">{index} / {total_chapters}</small>' if total_chapters > 1 else ""
         chapters.append(f"""<section class="article-chapter" id="chapter_{index}">
 <h2 class="chapter-heading"><span>{escape(chapter_heading(chapter, index))}</span>{step_label}</h2>
 {note("章节简介", chapter.summary, overline="CHAPTER SUMMARY")}{note("章首作者附注", chapter.start_notes, overline="CHAPTER NOTE")}
 <div class="article-prose">{reading_html(chapter.body)}</div>
-{note("章末作者附注", chapter.end_notes, overline="END NOTE")}{chapter_nav}</section>""")
+{note("章末作者附注", chapter.end_notes, overline="END NOTE")}</section>""")
     overview_url = escape(home_url(**back)) if back else "/"
     versions_url = escape(with_query(f"/works/{wid}", back))
     availability = ('<p class="notice">当前版本缺少可读正文，正在显示最近一份留存版。</p>'
@@ -1889,7 +1900,15 @@ def article_html(
     hidden = (f'<p class="muted">抓取时 AO3 隐藏了{escape("、".join(article.hidden_fields))}。</p>'
               if article.hidden_fields else "")
     dl_menu = download_menu(wid, version.id, has_article=True, formats=version.files.keys())
-    toc_fab = '<button type="button" class="button small fab-toc" id="reader-toc-btn">目录</button>' if total_chapters > 1 else ""
+    bottom_nav = (
+        f'<nav class="reader-bottom-nav" id="reader-bottom-nav" aria-label="章节导航">'
+        f'<a class="button small nav-prev is-disabled" id="reader-prev-btn" href="#chapter_1" aria-disabled="true" tabindex="-1">← 上一章</a>'
+        f'<button type="button" class="button small nav-toc" id="reader-toc-btn">目录 <span id="reader-chapter-indicator" class="muted">1 / {total_chapters}</span></button>'
+        f'<a class="button small nav-next" id="reader-next-btn" href="#chapter_2">下一章 →</a>'
+        f'</nav>'
+        if total_chapters > 1 else ""
+    )
+    fab_cls = "reader-fab has-bottom-nav" if total_chapters > 1 else "reader-fab"
     summary_block = note("作品简介", summary, "h2", overline="SUMMARY")
     start_note_block = note("作品首注", article.sections.get("作品首注", []), "h2", overline="AUTHOR'S NOTE")
     front_cls = "front-matter-grid is-pair" if (summary_block and start_note_block) else "front-matter-grid"
@@ -1943,7 +1962,8 @@ def article_html(
     {''.join(chapters)}{note("作品尾注", article.sections.get("作品尾注", []), "h2", overline="AFTERWORD")}
   </article>
 </div>
-<div class="reader-fab" aria-label="阅读快捷导航">{toc_fab}<button type="button" class="button small" id="reader-top-btn">↑ 顶部</button></div>"""
+{bottom_nav}
+<div class="{fab_cls}" aria-label="阅读快捷导航"><button type="button" class="button small" id="reader-top-btn">↑ 顶部</button></div>"""
     return page(title, contents, detail=True, reading=True, logout_proof=logout_proof)
 
 
@@ -2607,7 +2627,7 @@ def serve(
             author, tag = query.get("author", "").strip(), query.get("tag", "").strip()
             wip, noted = query.get("wip") == "1", query.get("noted") == "1"
             source_q = query.get("source", "").strip()
-            source_val = source_q if source_q in WORK_SOURCES else ""
+            source_val = source_q if source_q in SOURCE_FILTERS else ""
             later_val = query.get("later") == "1"
             page_num = positive_id(query.get("page", "")) or 1
             back = overview_query(

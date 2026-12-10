@@ -123,8 +123,22 @@ document.addEventListener('DOMContentLoaded', () => {
   const tocLinks = new Map(
     Array.from(document.querySelectorAll('.toc-list a[href^="#"]')).map(a => [a.getAttribute('href').slice(1), a])
   );
+  const prevChapterBtn = document.querySelector('#reader-prev-btn');
+  const nextChapterBtn = document.querySelector('#reader-next-btn');
+  const chapterIndicator = document.querySelector('#reader-chapter-indicator');
   if (progressBar || chapterEls.length > 1) {
     let scrollTick = false;
+    const setNavLinkState = (btn, targetEl, enabled) => {
+      if (!btn || !targetEl) return;
+      btn.setAttribute('href', `#${targetEl.id}`);
+      btn.classList.toggle('is-disabled', !enabled);
+      btn.setAttribute('aria-disabled', enabled ? 'false' : 'true');
+      if (enabled) {
+        btn.removeAttribute('tabindex');
+      } else {
+        btn.setAttribute('tabindex', '-1');
+      }
+    };
     const updateReadingProgress = () => {
       scrollTick = false;
       const docEl = document.documentElement;
@@ -133,17 +147,27 @@ document.addEventListener('DOMContentLoaded', () => {
       if (progressBar) {
         progressBar.style.width = `${(ratio * 100).toFixed(1)}%`;
       }
-      if (chapterEls.length > 1 && tocLinks.size) {
-        let activeId = chapterEls[0].id;
-        for (const ch of chapterEls) {
-          if (ch.getBoundingClientRect().top <= 140) {
-            activeId = ch.id;
+      if (chapterEls.length > 1) {
+        let activeIdx = 0;
+        for (let i = 0; i < chapterEls.length; i += 1) {
+          if (chapterEls[i].getBoundingClientRect().top <= 140) {
+            activeIdx = i;
           } else {
             break;
           }
         }
+        const activeId = chapterEls[activeIdx].id;
         for (const [id, link] of tocLinks.entries()) {
           link.classList.toggle('is-current', id === activeId);
+        }
+        setNavLinkState(prevChapterBtn, chapterEls[Math.max(0, activeIdx - 1)], activeIdx > 0);
+        setNavLinkState(
+          nextChapterBtn,
+          chapterEls[Math.min(chapterEls.length - 1, activeIdx + 1)],
+          activeIdx < chapterEls.length - 1
+        );
+        if (chapterIndicator) {
+          chapterIndicator.textContent = `${activeIdx + 1} / ${chapterEls.length}`;
         }
       }
     };
@@ -154,6 +178,24 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }, { passive: true });
     updateReadingProgress();
+  }
+  for (const navBtn of [prevChapterBtn, nextChapterBtn]) {
+    if (!navBtn) continue;
+    navBtn.addEventListener('click', event => {
+      if (navBtn.classList.contains('is-disabled')) {
+        event.preventDefault();
+        return;
+      }
+      const href = navBtn.getAttribute('href') || '';
+      if (!href.startsWith('#')) return;
+      const target = document.getElementById(href.slice(1));
+      if (!target) return;
+      event.preventDefault();
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, '', href);
+      }
+    });
   }
 
   // Auto-apply overview sort selection and search clear without requiring a separate button.
@@ -200,13 +242,18 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Reader chapter & top quick navigation.
   const toc = document.querySelector('#toc');
+  const sidebar = document.querySelector('#reader-sidebar');
   const openToc = () => {
     if (!toc) return;
     if (readerSidebar === 'collapsed') {
       setSidebarState('open');
     }
     toc.open = true;
-    toc.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (sidebar && window.getComputedStyle(sidebar).position === 'sticky') {
+      sidebar.scrollTo({ top: Math.max(0, toc.offsetTop - 12), behavior: 'smooth' });
+    } else {
+      toc.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   };
   const tocBtn = document.querySelector('#reader-toc-btn');
   if (tocBtn) tocBtn.addEventListener('click', openToc);

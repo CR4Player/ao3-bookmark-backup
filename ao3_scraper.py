@@ -639,10 +639,18 @@ def download_work(
 # 元数据合并 & 增量抓取流程
 # --------------------------------------------------------------------------
 def merge_blurb_metadata(
-    rec: dict[str, Any], blurb: dict[str, Any], *, work_fields: bool = True, source: str = "bookmark"
+    rec: dict[str, Any], blurb: dict[str, Any], *, work_fields: bool = True, source: str = "bookmark",
+    existing_sources: list[str] | None = None,
 ) -> None:
     """用书签或阅读历史页面上现成的元数据补全本地记录。"""
-    existing_sources = work_sources(rec) if rec else []
+    if existing_sources is None:
+        has_existing = any(
+            k in rec for k in (
+                "sources", "title", "updated_at", "downloaded_at",
+                "article_saved", "bookmark_date", "bookmark_snapshot", "file", "files",
+            )
+        )
+        existing_sources = work_sources(rec) if has_existing else []
     rec["sources"] = list(dict.fromkeys([*existing_sources, source]))
     if work_fields:
         for key in (*WORK_FIELDS, "work_date"):
@@ -726,6 +734,7 @@ def _archive_work(
     work_id = blurb["object_id"]
     wid = str(work_id)
     prior = works.get(wid, {})
+    prior_sources = work_sources(prior) if prior else []
     record = dict(prior)
     stamp = blurb["updated_at"] or prior.get("updated_at") or 0
     previous_bookmark = prior.get("bookmark_snapshot", snapshot(prior))
@@ -754,7 +763,7 @@ def _archive_work(
     if not capture and not targets:
         if not cfg.dry_run:
             if not retry:
-                merge_blurb_metadata(record, blurb, work_fields=False, source=source)
+                merge_blurb_metadata(record, blurb, work_fields=False, source=source, existing_sources=prior_sources)
             if source == "bookmark":
                 record["metadata_only"] = False
                 record.pop("capture_requested", None)
@@ -782,10 +791,12 @@ def _archive_work(
 
     checked = now_iso()
     if not retry:
-        merge_blurb_metadata(record, blurb, work_fields=not (prior.get("article_saved") or existing_files), source=source)
+        merge_blurb_metadata(
+            record, blurb, work_fields=not (prior.get("article_saved") or existing_files),
+            source=source, existing_sources=prior_sources,
+        )
     else:
-        existing_sources = work_sources(record) if record else []
-        record["sources"] = list(dict.fromkeys([*existing_sources, source]))
+        record["sources"] = list(dict.fromkeys([*prior_sources, source]))
     article = None
     size = 0
     if capture:
@@ -971,6 +982,8 @@ def _scan_bookmark_pages(
 
         blurbs, total_li, has_next = parse_page(html, current_page=page)
         if total_li == 0:
+            if not sort_by_updated and meta_out is not None:
+                meta_out["bookmark_scan_complete"] = True
             log.info("%s第 %d 页没有书签，翻页结束", mode_label, page)
             return True, False
 
@@ -1197,6 +1210,8 @@ def _scan_bookmark_pages(
                 return True, False
 
         if not has_next:
+            if not sort_by_updated and meta_out is not None:
+                meta_out["bookmark_scan_complete"] = True
             log.info("%s已到最后一页（第 %d 页）", mode_label, page)
             return True, False
 
@@ -1489,6 +1504,32 @@ def retry_works(
     return stats, True
 
 
+def _reconcile_bookmark_sources(
+    archive: Archive, works: dict[str, Any], bookmark_seen_ids: set[str],
+) -> int:
+    """校正全量书签扫描后仍残留的「仅阅读历史却被误标为书签」记录。"""
+    fixed = 0
+    for wid, rec in list(works.items()):
+        if f"work:{wid}" in bookmark_seen_ids:
+            continue
+        srcs = work_sources(rec)
+        if (
+            "bookmark" in srcs
+            and "history" in srcs
+            and not rec.get("bookmark_date")
+            and not rec.get("bookmark_notes")
+            and not rec.get("bookmark_tags")
+        ):
+            updated = dict(rec)
+            updated["sources"] = [s for s in srcs if s != "bookmark"]
+            archive.save_status(wid, updated)
+            works[wid] = updated
+            fixed += 1
+    if fixed:
+        log.info("已自动校正 %d 篇仅阅读历史作品的来源标记（移出书签分类）", fixed)
+    return fixed
+
+
 def run_once(
     cfg: Config, client: AO3Client, state: dict[str, Any], stop: threading.Event,
     *,
@@ -1539,6 +1580,16 @@ def run_once(
                 writer=writer,
             )
             page_ok = page_ok and ok2
+
+        if (
+            page_ok
+            and not stopped_early
+            and scan_meta.get("bookmark_scan_complete")
+            and client.logged_in
+            and archive is not None
+            and not cfg.dry_run
+        ):
+            _reconcile_bookmark_sources(archive, state["works"], seen_ids)
 
     if (cfg.sync_history or cfg.history_only) and archive is not None and not stop.is_set():
         hist_ok = _scan_history_pages(

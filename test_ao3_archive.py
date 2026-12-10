@@ -557,12 +557,17 @@ class SQLiteArchiveTests(unittest.TestCase):
         for theme_id in ("sage", "lavender", "crimson", "dusk", "midnight"):
             self.assertIn(f'value="{theme_id}"', page_html)
         self.assertNotIn("章节目录 · 1 章", page_html)
+        self.assertNotIn('id="reader-bottom-nav"', page_html)
 
         two_ch = read_work_page(work_page(single=True, count="1/1"))
         two_ch.chapters.append(two_ch.chapters[0])
         multi_html = article_html("101", new_ver, two_ch)
         self.assertIn("章节目录 · 2 章", multi_html)
-        self.assertIn("下一章 →", multi_html)
+        self.assertIn('id="reader-bottom-nav"', multi_html)
+        self.assertIn('id="reader-prev-btn"', multi_html)
+        self.assertIn('id="reader-next-btn"', multi_html)
+        self.assertEqual(multi_html.count("下一章 →"), 1)
+        self.assertNotIn('class="chapter-nav"', multi_html)
 
     def test_retry_works_preserves_bookmark_notes_and_tags(self):
         cfg = replace(self.cfg, formats=("html",))
@@ -1369,6 +1374,7 @@ class ReadingHistoryTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(stats["downloaded"], 1)
         rec, versions, events, _ = self.archive.detail("301", reader)
+        self.assertEqual(rec["sources"], ["history"])
         self.assertFalse(rec["metadata_only"])
         self.assertEqual(len(versions), 1)
         self.assertEqual(events[0]["kind"], "history")
@@ -1377,7 +1383,10 @@ class ReadingHistoryTests(unittest.TestCase):
         # Quiet event does not inflate since/unread
         self.assertEqual(overview_html(self.archive, reader, "since", "", "event").count("全文历史篇"), 0)
         self.assertEqual(overview_html(self.archive, reader, "unread", "", "event").count("全文历史篇"), 0)
-        self.assertIn("全文历史篇", overview_html(self.archive, reader, "all", "", "event"))
+        self.assertNotIn("全文历史篇", overview_html(self.archive, reader, "all", "", "event", source="bookmark"))
+        hist_only_html = overview_html(self.archive, reader, "all", "", "event", source="history_only")
+        self.assertIn("全文历史篇", hist_only_html)
+        self.assertIn("仅历史", hist_only_html)
 
     def test_sync_history_incremental_stop_and_backfill(self):
         p1 = "<ol>" + reading_blurb(401, "第一页", 100) + '</ol><ol class="pagination"><li class="next"><a href="/users/alice/readings?page=2">Next</a></li></ol>'
@@ -1455,6 +1464,52 @@ class ReadingHistoryTests(unittest.TestCase):
         self.assertEqual(r_stats["downloaded"], 1)
         _, article, _ = self.archive.read_latest_article("202")
         self.assertIn("按需抓取的正文", article.to_markdown({}))
+
+    def test_reconcile_misclassified_history_sources_on_full_bookmark_scan(self):
+        self.archive.bind_user("alice")
+        self.archive.save_capture("101", {
+            "title": "在列表里的书签", "updated_at": 100, "downloaded_at": backup.now_iso(),
+            "bookmark_date": "08 Dec 2026", "sources": ["bookmark", "history"],
+        }, read_work_page(work_page().replace("示例作品".encode(), "在列表里的书签".encode())), {})
+        self.archive.save_capture("102", {
+            "title": "旧书签已失效", "updated_at": 100, "downloaded_at": backup.now_iso(),
+            "bookmark_date": "01 Jan 2025", "sources": ["bookmark", "history"],
+        }, read_work_page(work_page().replace("示例作品".encode(), "旧书签已失效".encode())), {})
+        self.archive.save_capture("202", {
+            "title": "被误标的仅历史作品", "updated_at": 200, "downloaded_at": backup.now_iso(),
+            "history_last_visited_date": "2026-12-10", "sources": ["bookmark", "history"],
+        }, read_work_page(work_page().replace("示例作品".encode(), "被误标的仅历史作品".encode())), {})
+
+        bm_page = "<ol>" + bookmark(101, "在列表里的书签", 100) + "</ol>"
+        hist_page = "<ol>" + reading_blurb(202, "被误标的仅历史作品", 200) + "</ol>"
+        client = HistoryClient(
+            bookmark_pages={1: bm_page},
+            history_pages={1: hist_page},
+            work_pages={
+                101: work_page().replace("示例作品".encode(), "在列表里的书签".encode()),
+                202: work_page().replace("示例作品".encode(), "被误标的仅历史作品".encode()),
+            },
+        )
+        stats, ok = backup.run_once(
+            replace(self.cfg, history_mode="full"), client, self.archive.scan_state("alice"),
+            threading.Event(), archive=self.archive,
+        )
+        self.assertTrue(ok)
+        reader, _ = self.archive.reader("", visit=True)
+        self.assertEqual(self.archive.detail("101", reader)[0]["sources"], ["bookmark", "history"])
+        self.assertEqual(self.archive.detail("102", reader)[0]["sources"], ["bookmark", "history"])
+        self.assertEqual(self.archive.detail("202", reader)[0]["sources"], ["history"])
+
+        all_html = overview_html(self.archive, reader, "all", "", "event")
+        self.assertIn("书签 <span>2</span>", all_html)
+        self.assertIn("仅历史 <span>1</span>", all_html)
+        bm_only = overview_html(self.archive, reader, "all", "", "event", source="bookmark")
+        self.assertIn("在列表里的书签", bm_only)
+        self.assertIn("旧书签已失效", bm_only)
+        self.assertNotIn("被误标的仅历史作品", bm_only)
+        hist_only = overview_html(self.archive, reader, "all", "", "event", source="history_only")
+        self.assertIn("被误标的仅历史作品", hist_only)
+        self.assertNotIn("在列表里的书签", hist_only)
 
     def test_sync_history_skips_cleanly_in_public_mode(self):
         cfg = replace(self.cfg, user="", password="", auth_mode="public", sync_history=True)
