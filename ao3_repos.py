@@ -21,10 +21,10 @@ from uuid import uuid4
 from ao3_db import (
     ANCHOR_MODES, AO3_AUTH_MODES, BACKUP_ACTIONS, CREDENTIAL_KEY_FILE,
     DOWNLOAD_FORMATS, HISTORY_MODES, INTERVAL_UNITS, PBKDF2_ITERATIONS,
-    SCHEDULE_MODES, SETUP_ALPHABET, SETUP_TOKEN_FILE, TRANSLATION_MODES,
-    TRANSLATION_PROTOCOLS, UNIT_SECONDS, VISIT_WINDOW_SECONDS, WEEKDAY_LABELS,
-    WORK_SOURCES, ArchiveFile, Database, Version, encode, parse_hhmm,
-    timestamp, work_sources,
+    SCHEDULE_MODES, SETUP_ALPHABET, SETUP_TOKEN_FILE, THINKING_LEVELS,
+    TRANSLATION_MODES, TRANSLATION_PROTOCOLS, UNIT_SECONDS, VISIT_WINDOW_SECONDS,
+    WEEKDAY_LABELS, WORK_SOURCES, ArchiveFile, Database, Version, encode,
+    parse_hhmm, timestamp, work_sources,
 )
 from ao3_content import paragraphs
 from ao3_diff import Export, WORK_FIELDS, read_export
@@ -1438,6 +1438,7 @@ class TranslationProviderProfile:
     timeout: int = 120
     chunk_chars: int = 2800
     context_paragraphs: int = 3
+    thinking_level: str = "off"
     system_prompt: str = ""
     glossary_notes: str = ""
     extra_headers: str = ""
@@ -1483,6 +1484,9 @@ class TranslationProviderProfile:
             context_paragraphs = min(8, max(0, int(data.get("context_paragraphs", 3))))
         except (TypeError, ValueError):
             context_paragraphs = 3
+        thinking_level = str(data.get("thinking_level") or "off").strip().lower()
+        if thinking_level not in THINKING_LEVELS:
+            thinking_level = "off"
         system_prompt = str(data.get("system_prompt") or "").strip()[:8000]
         glossary_notes = str(data.get("glossary_notes") or "").strip()[:8000]
         extra_headers = str(data.get("extra_headers") or "").strip()[:4000]
@@ -1492,6 +1496,7 @@ class TranslationProviderProfile:
             api_key_enc=api_key_enc, model=model, temperature=temperature,
             top_p=top_p, max_tokens=max_tokens, timeout=timeout,
             chunk_chars=chunk_chars, context_paragraphs=context_paragraphs,
+            thinking_level=thinking_level,
             system_prompt=system_prompt, glossary_notes=glossary_notes,
             extra_headers=extra_headers, extra_body=extra_body,
         )
@@ -1510,6 +1515,7 @@ class TranslationProviderProfile:
             "timeout": self.timeout,
             "chunk_chars": self.chunk_chars,
             "context_paragraphs": self.context_paragraphs,
+            "thinking_level": self.thinking_level,
             "system_prompt": self.system_prompt,
             "glossary_notes": self.glossary_notes,
             "extra_headers": self.extra_headers,

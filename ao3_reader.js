@@ -4,14 +4,14 @@ const fontKey = 'ao3-reader-font';
 const sizeKey = 'ao3-reader-size';
 const widthKey = 'ao3-reader-width';
 const densityKey = 'ao3-reader-density';
-const sidebarKey = 'ao3-reader-sidebar';
+const railKey = 'ao3-rail-state';
 const motionKey = 'ao3-reader-motion';
 const themes = ['system', 'day', 'sage', 'lavender', 'sepia', 'crimson', 'night', 'dusk', 'midnight'];
 const fonts = ['sans', 'wenkai', 'misans', 'serif', 'kaiti', 'system'];
 const sizes = ['small', 'medium', 'large', 'xlarge'];
 const widths = ['narrow', 'medium', 'wide'];
 const densities = ['compact', 'cozy'];
-const sidebars = ['open', 'collapsed'];
+const railStates = ['open', 'collapsed'];
 const motions = ['full', 'reduced'];
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
 
@@ -38,7 +38,7 @@ let fontFamily = readPref(fontKey, fonts, 'sans');
 let fontSize = readPref(sizeKey, sizes, 'medium');
 let pageWidth = readPref(widthKey, widths, 'medium');
 let listDensity = readPref(densityKey, densities, 'compact');
-let readerSidebar = readPref(sidebarKey, sidebars, 'open');
+let railState = readPref(railKey, railStates, 'open');
 let motionPref = readPref(motionKey, motions, 'full');
 
 function applyPrefs() {
@@ -48,7 +48,7 @@ function applyPrefs() {
   document.documentElement.dataset.readerSize = fontSize;
   document.documentElement.dataset.readerWidth = pageWidth;
   document.documentElement.dataset.readerDensity = listDensity;
-  document.documentElement.dataset.readerSidebar = readerSidebar;
+  document.documentElement.dataset.rail = railState;
   document.documentElement.dataset.readerMotion = motionPref;
 }
 
@@ -101,25 +101,65 @@ document.addEventListener('DOMContentLoaded', () => {
     syncDensityBtns();
   }
 
-  // Reader sidebar collapse / expand toggle & reading progress bar.
-  const sidebarToggle = document.querySelector('#reader-sidebar-toggle');
-  const syncSidebarBtn = () => {
-    if (!sidebarToggle) return;
-    const collapsed = readerSidebar === 'collapsed';
-    sidebarToggle.textContent = collapsed ? '⇥ 展开侧栏' : '⇤ 收起侧栏';
-    sidebarToggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
-  };
-  const setSidebarState = next => {
-    readerSidebar = next === 'collapsed' ? 'collapsed' : 'open';
-    applyPrefs();
-    savePref(sidebarKey, readerSidebar);
-    syncSidebarBtn();
-  };
-  if (sidebarToggle) {
-    sidebarToggle.addEventListener('click', () => {
-      setSidebarState(readerSidebar === 'collapsed' ? 'open' : 'collapsed');
+  // Collapsible desktop navigation rail.
+  const railToggle = document.querySelector('#app-rail-toggle');
+  if (railToggle) {
+    const syncRailBtn = () => {
+      const collapsed = railState === 'collapsed';
+      railToggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      railToggle.title = collapsed ? '展开左侧导航栏' : '折叠左侧导航栏';
+    };
+    railToggle.addEventListener('click', () => {
+      railState = railState === 'collapsed' ? 'open' : 'collapsed';
+      applyPrefs();
+      savePref(railKey, railState);
+      syncRailBtn();
     });
-    syncSidebarBtn();
+    syncRailBtn();
+  }
+
+  // Generic inline password / secret visibility toggle.
+  for (const eyeBtn of document.querySelectorAll('[data-pw-toggle]')) {
+    eyeBtn.addEventListener('click', () => {
+      const wrap = eyeBtn.closest('.input-adorn');
+      const input = wrap ? wrap.querySelector('input') : null;
+      if (!input) return;
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      eyeBtn.setAttribute('aria-pressed', show ? 'true' : 'false');
+      const openSvg = eyeBtn.querySelector('[data-eye-open]');
+      const closedSvg = eyeBtn.querySelector('[data-eye-closed]');
+      if (openSvg) openSvg.hidden = show;
+      if (closedSvg) closedSvg.hidden = !show;
+    });
+  }
+
+  // Tabbed system settings navigation.
+  const settingsTabs = Array.from(document.querySelectorAll('[data-settings-tab]'));
+  const settingsPanels = Array.from(document.querySelectorAll('[data-settings-panel]'));
+  if (settingsTabs.length && settingsPanels.length) {
+    const activateTab = key => {
+      for (const t of settingsTabs) {
+        const active = t.dataset.settingsTab === key;
+        t.classList.toggle('is-active', active);
+        t.setAttribute('aria-selected', active ? 'true' : 'false');
+      }
+      for (const p of settingsPanels) {
+        p.hidden = p.dataset.settingsPanel !== key;
+      }
+    };
+    for (const t of settingsTabs) {
+      t.addEventListener('click', () => {
+        const key = t.dataset.settingsTab;
+        activateTab(key);
+        if (window.history && window.history.replaceState) {
+          const url = new URL(window.location.href);
+          url.searchParams.set('tab', key);
+          url.searchParams.delete('saved');
+          window.history.replaceState(null, '', url.pathname + url.search);
+        }
+      });
+    }
   }
 
   const progressBar = document.querySelector('#reading-progress');
@@ -255,30 +295,99 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // Reader chapter & top quick navigation.
-  const toc = document.querySelector('#toc');
-  const sidebar = document.querySelector('#reader-sidebar');
-  const openToc = () => {
-    if (!toc) return;
-    if (readerSidebar === 'collapsed') {
-      setSidebarState('open');
+  // Reader floating chapter jumper & typography popovers.
+  const tocPopover = document.querySelector('#reader-toc-popover');
+  const tocBtn = document.querySelector('#reader-toc-btn');
+  const tocCloseBtn = document.querySelector('#reader-toc-close');
+  const tocSearch = document.querySelector('#reader-toc-search');
+  const tocListEl = document.querySelector('#reader-toc-list');
+  const prefsPopover = document.querySelector('#reader-prefs-popover');
+  const prefsTopBtn = document.querySelector('#reader-prefs-top-btn');
+  const prefsDockBtn = document.querySelector('#reader-prefs-dock-btn');
+  const prefsCloseBtn = document.querySelector('#reader-prefs-close');
+
+  const setTocOpen = open => {
+    if (!tocPopover) return;
+    if (open && prefsPopover && !prefsPopover.hidden) {
+      setPrefsOpen(false);
     }
-    toc.open = true;
-    if (sidebar && window.getComputedStyle(sidebar).position === 'sticky') {
-      sidebar.scrollTo({ top: Math.max(0, toc.offsetTop - 12), behavior: 'smooth' });
-    } else {
-      toc.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    tocPopover.hidden = !open;
+    if (tocBtn) tocBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      if (tocListEl) {
+        const currentLink = tocListEl.querySelector('a.is-current');
+        if (currentLink) currentLink.scrollIntoView({ block: 'center' });
+      }
+      if (tocSearch) tocSearch.focus();
     }
   };
-  const tocBtn = document.querySelector('#reader-toc-btn');
-  if (tocBtn) tocBtn.addEventListener('click', openToc);
-  for (const link of document.querySelectorAll('.toc-jump')) {
-    link.addEventListener('click', event => {
-      if (!toc) return;
+  const setPrefsOpen = open => {
+    if (!prefsPopover) return;
+    if (open && tocPopover && !tocPopover.hidden) {
+      setTocOpen(false);
+    }
+    prefsPopover.hidden = !open;
+    if (prefsTopBtn) prefsTopBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (prefsDockBtn) prefsDockBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  };
+
+  if (tocBtn && tocPopover) {
+    tocBtn.addEventListener('click', () => setTocOpen(tocPopover.hidden));
+  }
+  if (tocCloseBtn) tocCloseBtn.addEventListener('click', () => setTocOpen(false));
+  if (tocListEl) {
+    tocListEl.addEventListener('click', event => {
+      const link = event.target.closest('a[href^="#"]');
+      if (!link) return;
+      const target = document.getElementById(link.getAttribute('href').slice(1));
+      if (!target) return;
       event.preventDefault();
-      openToc();
+      setTocOpen(false);
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, '', link.getAttribute('href'));
+      }
     });
   }
+  if (tocSearch && tocListEl) {
+    tocSearch.addEventListener('input', () => {
+      const q = tocSearch.value.trim().toLowerCase();
+      for (const li of tocListEl.querySelectorAll('li')) {
+        const txt = (li.textContent || '').toLowerCase();
+        li.hidden = Boolean(q) && !txt.includes(q);
+      }
+    });
+  }
+  if (prefsTopBtn && prefsPopover) {
+    prefsTopBtn.addEventListener('click', () => setPrefsOpen(prefsPopover.hidden));
+  }
+  if (prefsDockBtn && prefsPopover) {
+    prefsDockBtn.addEventListener('click', () => setPrefsOpen(prefsPopover.hidden));
+  }
+  if (prefsCloseBtn) prefsCloseBtn.addEventListener('click', () => setPrefsOpen(false));
+
+  if (tocPopover || prefsPopover) {
+    document.addEventListener('click', event => {
+      if (tocPopover && !tocPopover.hidden) {
+        if (!tocPopover.contains(event.target) && !(tocBtn && tocBtn.contains(event.target))) {
+          setTocOpen(false);
+        }
+      }
+      if (prefsPopover && !prefsPopover.hidden) {
+        const onBtns = (prefsTopBtn && prefsTopBtn.contains(event.target)) || (prefsDockBtn && prefsDockBtn.contains(event.target));
+        if (!prefsPopover.contains(event.target) && !onBtns) {
+          setPrefsOpen(false);
+        }
+      }
+    });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        if (tocPopover && !tocPopover.hidden) setTocOpen(false);
+        if (prefsPopover && !prefsPopover.hidden) setPrefsOpen(false);
+      }
+    });
+  }
+
   const topBtn = document.querySelector('#reader-top-btn');
   if (topBtn) {
     topBtn.addEventListener('click', () => {
@@ -913,29 +1022,6 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // Mobile AO3 filter drawer.
-  const filterSidebar = document.querySelector('#ao3-filter-sidebar');
-  const filterOpenBtn = document.querySelector('#ao3-filter-open');
-  const filterCloseBtn = document.querySelector('#ao3-filter-close');
-  const filterBackdrop = document.querySelector('#ao3-filter-backdrop');
-  if (filterSidebar && filterOpenBtn && filterBackdrop) {
-    const setFilterDrawer = open => {
-      filterSidebar.classList.toggle('is-open', open);
-      filterBackdrop.hidden = !open;
-      filterOpenBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
-      if (open && filterCloseBtn) filterCloseBtn.focus();
-      if (!open) filterOpenBtn.focus();
-    };
-    filterOpenBtn.addEventListener('click', () => setFilterDrawer(true));
-    if (filterCloseBtn) filterCloseBtn.addEventListener('click', () => setFilterDrawer(false));
-    filterBackdrop.addEventListener('click', () => setFilterDrawer(false));
-    document.addEventListener('keydown', event => {
-      if (event.key === 'Escape' && filterSidebar.classList.contains('is-open')) {
-        setFilterDrawer(false);
-      }
-    });
-  }
-
   // AO3-style incremental multi-tag token/chip picker (inc_tags / exc_tags).
   const tagPickers = Array.from(document.querySelectorAll('[data-tag-picker]'));
   if (tagPickers.length) {
@@ -1230,11 +1316,10 @@ document.addEventListener('DOMContentLoaded', () => {
     logPreEl.addEventListener('ao3:log-updated', applyLogFilter);
   }
 
-  // Multi-profile AI translation settings manager.
+  // Simplified 7-field multi-profile AI translation settings manager.
   const aiRoot = document.querySelector('#ai-settings-root');
   if (aiRoot) {
     const proofVal = aiRoot.dataset.proof || '';
-    const presets = JSON.parse(aiRoot.dataset.aiPresets || '{}');
     const defaultPrompt = aiRoot.dataset.aiDefaultPrompt || '';
     let state = JSON.parse(aiRoot.dataset.aiConfig || '{}');
     if (!Array.isArray(state.profiles)) state.profiles = [];
@@ -1246,26 +1331,29 @@ document.addEventListener('DOMContentLoaded', () => {
         base_url: 'https://api.openai.com/v1',
         has_api_key: false,
         model: 'gpt-4o-mini',
-        temperature: 0.3,
-        top_p: null,
-        max_tokens: 4096,
-        timeout: 120,
-        chunk_chars: 2800,
-        context_paragraphs: 3,
+        thinking_level: 'off',
         system_prompt: '',
-        glossary_notes: '',
-        extra_headers: '',
-        extra_body: '',
       });
       state.active_profile_id = 'default_openai';
     }
     let editingId = state.active_profile_id || state.profiles[0].id;
     const rawKeys = {};
     const clearKeys = {};
+    let fetchedModels = [];
+    let modelIdx = -1;
 
     const $ = id => document.getElementById(id);
     const listEl = $('ai-profiles-list');
     const feedbackEl = $('ai-settings-feedback');
+    const clearKeyBtn = $('ai-prof-clear-key-btn');
+    const modelInput = $('ai-prof-model');
+    const modelDropdown = $('ai-model-dropdown');
+
+    const defaultBaseUrls = {
+      openai_compatible: 'https://api.openai.com/v1',
+      anthropic: 'https://api.anthropic.com',
+      gemini: 'https://generativelanguage.googleapis.com',
+    };
 
     const showFeedback = (msg, tone = 'is-info') => {
       if (!feedbackEl) return;
@@ -1276,80 +1364,72 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const currentProfile = () => state.profiles.find(p => p.id === editingId) || state.profiles[0];
 
+    const syncClearKeyUi = p => {
+      if (!clearKeyBtn) return;
+      clearKeyBtn.hidden = !p.has_api_key;
+      const marked = Boolean(clearKeys[p.id]);
+      clearKeyBtn.classList.toggle('is-active', marked);
+      clearKeyBtn.setAttribute('aria-pressed', marked ? 'true' : 'false');
+      if (marked) {
+        $('ai-prof-key-hint').textContent = '已标记清除该配置保存的 API Key（保存配置后生效）。';
+      } else if (p.has_api_key) {
+        $('ai-prof-key-hint').textContent = '已加密保存 API Key（留空沿用原密钥，输入新值则覆盖）。';
+      } else {
+        $('ai-prof-key-hint').textContent = '未设置密钥（输入后将在服务端加密存储）。';
+      }
+    };
+
     const saveEditorToMemory = () => {
       const p = currentProfile();
       if (!p) return;
-      p.name = ($('ai-prof-name').value || '').trim() || '未命名服务商';
+      p.name = ($('ai-prof-name').value || '').trim() || '未命名配置';
       p.protocol = $('ai-prof-protocol').value || 'openai_compatible';
       p.base_url = ($('ai-prof-url').value || '').trim();
       p.model = ($('ai-prof-model').value || '').trim();
-      p.temperature = Number($('ai-prof-temp').value) || 0.3;
-      const tp = $('ai-prof-topp').value.trim();
-      p.top_p = tp === '' ? null : Number(tp);
-      p.max_tokens = parseInt($('ai-prof-maxtok').value, 10) || 4096;
-      p.chunk_chars = parseInt($('ai-prof-chunk').value, 10) || 2800;
-      p.context_paragraphs = parseInt($('ai-prof-ctx').value, 10);
-      if (Number.isNaN(p.context_paragraphs)) p.context_paragraphs = 3;
-      p.timeout = parseInt($('ai-prof-timeout').value, 10) || 120;
+      p.thinking_level = $('ai-prof-thinking').value || 'off';
       p.system_prompt = $('ai-prof-prompt').value || '';
-      p.glossary_notes = $('ai-prof-glossary').value || '';
-      p.extra_headers = $('ai-prof-headers').value || '';
-      p.extra_body = $('ai-prof-body').value || '';
       const keyVal = ($('ai-prof-apikey').value || '').trim();
       if (keyVal) rawKeys[p.id] = keyVal;
       else delete rawKeys[p.id];
-      clearKeys[p.id] = Boolean($('ai-prof-clear-key').checked);
     };
 
     const loadEditorFromProfile = () => {
       const p = currentProfile();
       if (!p) return;
-      $('ai-preset-select').value = '';
       $('ai-prof-name').value = p.name || '';
       $('ai-prof-protocol').value = p.protocol || 'openai_compatible';
       $('ai-prof-url').value = p.base_url || '';
       $('ai-prof-model').value = p.model || '';
-      $('ai-prof-temp').value = p.temperature ?? 0.3;
-      $('ai-prof-topp').value = p.top_p ?? '';
-      $('ai-prof-maxtok').value = p.max_tokens ?? 4096;
-      $('ai-prof-chunk').value = p.chunk_chars ?? 2800;
-      $('ai-prof-ctx').value = p.context_paragraphs ?? 3;
-      $('ai-prof-timeout').value = p.timeout ?? 120;
+      $('ai-prof-thinking').value = p.thinking_level || 'off';
       $('ai-prof-prompt').value = p.system_prompt || '';
-      $('ai-prof-glossary').value = p.glossary_notes || '';
-      $('ai-prof-headers').value = p.extra_headers || '';
-      $('ai-prof-body').value = p.extra_body || '';
       $('ai-prof-apikey').value = rawKeys[p.id] || '';
-      $('ai-prof-clear-key').checked = Boolean(clearKeys[p.id]);
-      $('ai-prof-key-hint').textContent = p.has_api_key
-        ? '已加密保存 API Key（留空沿用原密钥，输入新值则覆盖）。'
-        : '未设置密钥（输入后将在服务端 Fernet 加密存储）。';
+      syncClearKeyUi(p);
     };
 
     const renderProfiles = () => {
-      listEl.innerHTML = '';
+      listEl.replaceChildren();
       for (const p of state.profiles) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'ai-prof-item' + (p.id === editingId ? ' is-editing' : '');
-        const isActive = p.id === state.active_profile_id;
+        const chip = document.createElement('div');
+        chip.className = 'ai-prof-item' + (p.id === editingId ? ' is-editing' : '');
+        chip.setAttribute('role', 'option');
+        chip.setAttribute('tabindex', '0');
+        chip.setAttribute('aria-selected', p.id === editingId ? 'true' : 'false');
 
-        const top = document.createElement('div');
-        top.className = 'ai-prof-item-top';
-        const title = document.createElement('strong');
+        const title = document.createElement('span');
         title.textContent = p.name || '未命名';
-        top.appendChild(title);
-        if (isActive) {
+        chip.appendChild(title);
+
+        if (p.id === state.active_profile_id) {
           const badge = document.createElement('span');
           badge.className = 'ai-prof-badge';
-          badge.textContent = '当前生效';
-          top.appendChild(badge);
+          badge.textContent = '生效中';
+          chip.appendChild(badge);
         } else {
-          const useLink = document.createElement('span');
-          useLink.className = 'text-link';
-          useLink.textContent = '设为生效';
-          useLink.style.fontSize = '11.5px';
-          useLink.addEventListener('click', ev => {
+          const useBtn = document.createElement('button');
+          useBtn.type = 'button';
+          useBtn.className = 'ai-prof-use';
+          useBtn.textContent = '启用';
+          useBtn.addEventListener('click', ev => {
             ev.stopPropagation();
             saveEditorToMemory();
             state.active_profile_id = p.id;
@@ -1357,22 +1437,123 @@ document.addEventListener('DOMContentLoaded', () => {
             renderProfiles();
             loadEditorFromProfile();
           });
-          top.appendChild(useLink);
+          chip.appendChild(useBtn);
         }
-        const meta = document.createElement('span');
-        meta.className = 'ai-prof-meta';
-        meta.textContent = `${p.model || '未填模型'} · ${p.protocol}`;
-        btn.appendChild(top);
-        btn.appendChild(meta);
-        btn.addEventListener('click', () => {
+
+        const selectChip = () => {
           saveEditorToMemory();
           editingId = p.id;
+          fetchedModels = [];
+          closeModelDropdown();
           renderProfiles();
           loadEditorFromProfile();
+        };
+        chip.addEventListener('click', selectChip);
+        chip.addEventListener('keydown', ev => {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault();
+            selectChip();
+          }
         });
-        listEl.appendChild(btn);
+        listEl.appendChild(chip);
       }
     };
+
+    const closeModelDropdown = () => {
+      if (!modelDropdown) return;
+      modelDropdown.hidden = true;
+      modelDropdown.replaceChildren();
+      modelIdx = -1;
+      if (modelInput) modelInput.setAttribute('aria-expanded', 'false');
+    };
+
+    const renderModelDropdown = () => {
+      if (!modelDropdown || !modelInput) return;
+      const q = modelInput.value.trim().toLowerCase();
+      const items = fetchedModels.filter(m => !q || m.toLowerCase().includes(q));
+      modelDropdown.replaceChildren();
+      modelIdx = -1;
+      if (!items.length) {
+        closeModelDropdown();
+        return;
+      }
+      items.slice(0, 60).forEach((m, idx) => {
+        const li = document.createElement('li');
+        li.className = 'ai-model-option';
+        li.setAttribute('role', 'option');
+        li.setAttribute('aria-selected', m === modelInput.value ? 'true' : 'false');
+        li.textContent = m;
+        li.addEventListener('mouseenter', () => {
+          modelIdx = idx;
+          modelDropdown.querySelectorAll('.ai-model-option').forEach((el, i) => {
+            el.classList.toggle('is-active', i === modelIdx);
+          });
+        });
+        li.addEventListener('mousedown', ev => {
+          ev.preventDefault();
+          modelInput.value = m;
+          closeModelDropdown();
+        });
+        modelDropdown.appendChild(li);
+      });
+      modelDropdown.hidden = false;
+      modelInput.setAttribute('aria-expanded', 'true');
+    };
+
+    if (modelInput && modelDropdown) {
+      modelInput.addEventListener('focus', () => {
+        if (fetchedModels.length) renderModelDropdown();
+      });
+      modelInput.addEventListener('input', () => {
+        if (fetchedModels.length) renderModelDropdown();
+      });
+      modelInput.addEventListener('keydown', ev => {
+        const opts = Array.from(modelDropdown.querySelectorAll('.ai-model-option'));
+        if (ev.key === 'ArrowDown' && !modelDropdown.hidden && opts.length) {
+          ev.preventDefault();
+          modelIdx = (modelIdx + 1) % opts.length;
+          opts.forEach((el, i) => el.classList.toggle('is-active', i === modelIdx));
+          opts[modelIdx].scrollIntoView({ block: 'nearest' });
+        } else if (ev.key === 'ArrowUp' && !modelDropdown.hidden && opts.length) {
+          ev.preventDefault();
+          modelIdx = modelIdx <= 0 ? opts.length - 1 : modelIdx - 1;
+          opts.forEach((el, i) => el.classList.toggle('is-active', i === modelIdx));
+          opts[modelIdx].scrollIntoView({ block: 'nearest' });
+        } else if (ev.key === 'Enter' && !modelDropdown.hidden && modelIdx >= 0 && opts[modelIdx]) {
+          ev.preventDefault();
+          modelInput.value = opts[modelIdx].textContent || '';
+          closeModelDropdown();
+        } else if (ev.key === 'Escape' && !modelDropdown.hidden) {
+          ev.preventDefault();
+          closeModelDropdown();
+        }
+      });
+      modelInput.addEventListener('blur', () => {
+        window.setTimeout(() => closeModelDropdown(), 120);
+      });
+    }
+
+    $('ai-prof-protocol').addEventListener('change', () => {
+      const nextProto = $('ai-prof-protocol').value;
+      const curUrl = $('ai-prof-url').value.trim();
+      if (!curUrl || Object.values(defaultBaseUrls).includes(curUrl)) {
+        $('ai-prof-url').value = defaultBaseUrls[nextProto] || '';
+      }
+      saveEditorToMemory();
+    });
+
+    if (clearKeyBtn) {
+      clearKeyBtn.addEventListener('click', () => {
+        const p = currentProfile();
+        if (!p) return;
+        clearKeys[p.id] = !clearKeys[p.id];
+        if (clearKeys[p.id]) {
+          delete rawKeys[p.id];
+          $('ai-prof-apikey').value = '';
+        }
+        syncClearKeyUi(p);
+      });
+    }
 
     const newId = () => 'p_' + Math.random().toString(36).slice(2, 10);
 
@@ -1380,13 +1561,18 @@ document.addEventListener('DOMContentLoaded', () => {
       saveEditorToMemory();
       const id = newId();
       state.profiles.push({
-        id, name: `自定义配置 ${state.profiles.length + 1}`,
-        protocol: 'openai_compatible', base_url: 'https://api.openai.com/v1',
-        has_api_key: false, model: '', temperature: 0.3, top_p: null,
-        max_tokens: 4096, timeout: 120, chunk_chars: 2800, context_paragraphs: 3,
-        system_prompt: '', glossary_notes: '', extra_headers: '', extra_body: '',
+        id,
+        name: `配置 ${state.profiles.length + 1}`,
+        protocol: 'openai_compatible',
+        base_url: 'https://api.openai.com/v1',
+        has_api_key: false,
+        model: '',
+        thinking_level: 'off',
+        system_prompt: '',
       });
       editingId = id;
+      fetchedModels = [];
+      closeModelDropdown();
       renderProfiles();
       loadEditorFromProfile();
     });
@@ -1418,27 +1604,6 @@ document.addEventListener('DOMContentLoaded', () => {
       loadEditorFromProfile();
     });
 
-    $('ai-preset-select').addEventListener('change', () => {
-      const key = $('ai-preset-select').value;
-      const preset = presets[key];
-      if (!preset) return;
-      $('ai-prof-protocol').value = preset.protocol || 'openai_compatible';
-      $('ai-prof-url').value = preset.base_url || '';
-      if (preset.model) $('ai-prof-model').value = preset.model;
-      if (!$('ai-prof-name').value || $('ai-prof-name').value.startsWith('自定义配置') || $('ai-prof-name').value === '默认配置') {
-        $('ai-prof-name').value = preset.label || '服务商';
-      }
-      saveEditorToMemory();
-      renderProfiles();
-    });
-
-    $('ai-key-eye').addEventListener('click', () => {
-      const inp = $('ai-prof-apikey');
-      const isPw = inp.type === 'password';
-      inp.type = isPw ? 'text' : 'password';
-      $('ai-key-eye').textContent = isPw ? '隐藏' : '显示';
-    });
-
     $('ai-reset-prompt-btn').addEventListener('click', () => {
       $('ai-prof-prompt').value = defaultPrompt;
     });
@@ -1453,6 +1618,7 @@ document.addEventListener('DOMContentLoaded', () => {
       saveEditorToMemory();
       const btn = $('ai-fetch-models-btn');
       btn.disabled = true;
+      btn.classList.add('is-loading');
       showFeedback('正在拉取可用模型列表…', 'is-info');
       try {
         const res = await fetch('/api/ai/models', {
@@ -1462,18 +1628,15 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         const data = await res.json();
         if (!res.ok || !data.ok) throw new Error(data.error || '拉取模型失败');
-        const dl = $('ai-models-datalist');
-        dl.innerHTML = '';
-        for (const m of (data.models || [])) {
-          const opt = document.createElement('option');
-          opt.value = m;
-          dl.appendChild(opt);
-        }
-        showFeedback(`已获取 ${(data.models || []).length} 个模型，可在模型输入框下拉选择。`, 'is-ok');
+        fetchedModels = Array.isArray(data.models) ? data.models : [];
+        if (modelInput) modelInput.focus();
+        renderModelDropdown();
+        showFeedback(`已获取 ${fetchedModels.length} 个模型，点击下方列表即可选择。`, 'is-ok');
       } catch (err) {
         showFeedback(`拉取模型失败：${err.message}`, 'is-error');
       } finally {
         btn.disabled = false;
+        btn.classList.remove('is-loading');
       }
     });
 
@@ -1502,17 +1665,13 @@ document.addEventListener('DOMContentLoaded', () => {
       saveEditorToMemory();
       const btn = $('ai-save-btn');
       btn.disabled = true;
-      showFeedback('正在保存 AI 翻译配置…', 'is-info');
+      showFeedback('正在保存配置…', 'is-info');
       const modeRadio = aiRoot.querySelector('input[name="ai_mode"]:checked');
       const payload = {
         proof: proofVal,
         enabled: $('ai-enabled').checked,
         mode: modeRadio ? modeRadio.value : 'on_demand',
         target_lang: ($('ai-target-lang').value || '简体中文').trim(),
-        max_work_words: parseInt($('ai-max-words').value, 10) || 0,
-        skip_same_language: $('ai-skip-same').checked,
-        translate_metadata: $('ai-tr-meta').checked,
-        translate_history_only: $('ai-tr-hist').checked,
         active_profile_id: state.active_profile_id,
         profiles: state.profiles.map(buildProfilePayload),
       };
@@ -1532,7 +1691,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         renderProfiles();
         loadEditorFromProfile();
-        showFeedback('AI 翻译配置已保存（API Key 已加密存储）。', 'is-ok');
+        showFeedback('AI 翻译配置已保存。', 'is-ok');
       } catch (err) {
         showFeedback(`保存失败：${err.message}`, 'is-error');
       } finally {

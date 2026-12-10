@@ -32,6 +32,7 @@ WORK_SOURCES = ("bookmark", "history")
 NON_NOTIFY_EVENT_KINDS = ("file", "history")
 TRANSLATION_MODES = ("on_demand", "on_capture")
 TRANSLATION_PROTOCOLS = ("openai_compatible", "anthropic", "gemini")
+THINKING_LEVELS = ("off", "minimal", "low", "medium", "high")
 SETUP_TOKEN_FILE = ".setup_token"
 CREDENTIAL_KEY_FILE = ".credentials.key"
 SETUP_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"

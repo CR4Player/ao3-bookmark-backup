@@ -551,18 +551,22 @@ class SQLiteArchiveTests(unittest.TestCase):
         self.assertIn('/fonts/wenkai/style.css', page_html)
         self.assertIn('id="reader-size"', page_html)
         self.assertIn('id="reader-width"', page_html)
-        self.assertIn('id="reader-sidebar"', page_html)
-        self.assertIn('id="reader-sidebar-toggle"', page_html)
+        self.assertIn('class="ao3-work-meta"', page_html)
+        self.assertIn('id="reader-prefs-popover"', page_html)
+        self.assertEqual(page_html.count('<h1 data-tkey="meta.title">'), 1)
+        self.assertNotIn('id="reader-sidebar"', page_html)
         self.assertIn('id="reading-progress"', page_html)
         for theme_id in ("sage", "lavender", "crimson", "dusk", "midnight"):
             self.assertIn(f'value="{theme_id}"', page_html)
         self.assertNotIn("章节目录 · 1 章", page_html)
+        self.assertNotIn('id="reader-toc-popover"', page_html)
         self.assertNotIn('id="reader-bottom-nav"', page_html)
 
         two_ch = read_work_page(work_page(single=True, count="1/1"))
         two_ch.chapters.append(two_ch.chapters[0])
         multi_html = article_html("101", new_ver, two_ch)
         self.assertIn("章节目录 · 2 章", multi_html)
+        self.assertIn('id="reader-toc-popover"', multi_html)
         self.assertIn('id="reader-bottom-nav"', multi_html)
         self.assertIn('id="reader-prev-btn"', multi_html)
         self.assertIn('id="reader-next-btn"', multi_html)
@@ -1651,10 +1655,19 @@ class SidebarFilterAndTranslationTests(unittest.TestCase):
             ("anthropic", "https://api.anthropic.com", "x-api-key"),
             ("gemini", "https://generativelanguage.googleapis.com", "x-goog-api-key"),
         ):
-            prof = TranslationProviderProfile(id=proto, protocol=proto, base_url=base, model="m1")
+            prof = TranslationProviderProfile(id=proto, protocol=proto, base_url=base, model="m1", thinking_level="high")
             res = ao3_translate.test_provider_connection(prof, "k123", http_fn=fake_http)
             self.assertTrue(res["ok"])
             self.assertIn(hdr_key, calls[-1][1])
+            sent_payload = calls[-1][2]
+            if proto == "openai_compatible":
+                self.assertEqual(sent_payload.get("reasoning_effort"), "high")
+            elif proto == "gemini":
+                self.assertEqual(sent_payload["generationConfig"].get("thinkingConfig"), {"thinkingLevel": "HIGH"})
+            elif proto == "anthropic":
+                self.assertEqual(sent_payload.get("thinking"), {"type": "enabled", "budget_tokens": 16384})
+                self.assertNotIn("temperature", sent_payload)
+                self.assertNotIn("top_p", sent_payload)
 
         # Test chunking, AO3 metadata + glossary injection, sliding context & truncation half-split recovery
         article = read_work_page(work_page(count="1/1", tags=("Sherlock/John",)))
@@ -2069,6 +2082,29 @@ class SidebarFilterAndTranslationTests(unittest.TestCase):
             st, body_exc = req_raw("/api/tags/suggest?q=shelf&exclude=MyShelfFav")
             self.assertEqual(st, 200)
             self.assertEqual(json.loads(body_exc)["items"], [])
+
+            # Shell & tabbed settings & simplified 7-field AI layout checks
+            st, home_html = req_raw("/")
+            self.assertEqual(st, 200)
+            self.assertIn('id="app-rail-toggle"', home_html)
+            self.assertIn("退出登录", home_html)
+            self.assertNotIn(">锁定<", home_html)
+            self.assertNotIn('id="ao3-filter-open"', home_html)
+            self.assertNotIn('id="ao3-filter-backdrop"', home_html)
+
+            st, set_html = req_raw("/settings?tab=ai")
+            self.assertEqual(st, 200)
+            for tab_id in ("ai", "ao3", "appearance", "security"):
+                self.assertIn(f'data-settings-tab="{tab_id}"', set_html)
+                self.assertIn(f'data-settings-panel="{tab_id}"', set_html)
+            for field_id in (
+                "ai-prof-name", "ai-prof-protocol", "ai-prof-url",
+                "ai-prof-apikey", "ai-prof-model", "ai-prof-thinking", "ai-prof-prompt",
+                "ai-model-dropdown",
+            ):
+                self.assertIn(f'id="{field_id}"', set_html)
+            for removed_id in ("ai-prof-temp", "ai-prof-headers", "ai-max-words", "ai-preset-select"):
+                self.assertNotIn(f'id="{removed_id}"', set_html)
         finally:
             srv.shutdown()
             srv.server_close()

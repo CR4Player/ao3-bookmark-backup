@@ -235,6 +235,7 @@ def call_llm(
     extra_headers = _parse_json_obj(profile.extra_headers, "自定义请求头")
     extra_body = _parse_json_obj(profile.extra_body, "自定义请求体参数")
     limit_tokens = max_tokens if max_tokens is not None else profile.max_tokens
+    thinking_level = str(getattr(profile, "thinking_level", "off") or "off").strip().lower()
 
     if profile.protocol == "anthropic":
         url = _anthropic_endpoint(profile.base_url, "/v1/messages")
@@ -260,6 +261,13 @@ def call_llm(
             payload["system"] = "\n\n".join(sys_parts)
         if profile.top_p is not None:
             payload["top_p"] = profile.top_p
+        if thinking_level != "off":
+            budget_map = {"minimal": 1024, "low": 2048, "medium": 6144, "high": 16384}
+            budget = budget_map.get(thinking_level, 2048)
+            payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            payload["max_tokens"] = max(limit_tokens, budget + 1024)
+            payload.pop("temperature", None)
+            payload.pop("top_p", None)
         payload.update(extra_body)
         resp = request_fn(url, method="POST", headers=headers, payload=payload, timeout=profile.timeout, stop_event=stop_event)
         blocks = resp.get("content") or []
@@ -292,6 +300,8 @@ def call_llm(
         }
         if profile.top_p is not None:
             gen_cfg["topP"] = profile.top_p
+        if thinking_level != "off":
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": thinking_level.upper()}
         payload = {
             "contents": contents,
             "generationConfig": gen_cfg,
@@ -323,6 +333,8 @@ def call_llm(
     }
     if profile.top_p is not None:
         payload["top_p"] = profile.top_p
+    if thinking_level != "off":
+        payload["reasoning_effort"] = thinking_level
     payload.update(extra_body)
     resp = request_fn(url, method="POST", headers=headers, payload=payload, timeout=profile.timeout, stop_event=stop_event)
     choices = resp.get("choices") or []
@@ -348,11 +360,13 @@ def test_provider_connection(
     """Send a minimal probe request to verify endpoint, auth, and model."""
     t0 = time.monotonic()
     try:
+        thinking_level = str(getattr(profile, "thinking_level", "off") or "off").strip().lower()
+        probe_max_tokens = None if thinking_level != "off" else 32
         reply, reason = call_llm(
             profile,
             api_key,
             [{"role": "user", "content": "Reply with OK."}],
-            max_tokens=32,
+            max_tokens=probe_max_tokens,
             http_fn=http_fn,
         )
         ms = int((time.monotonic() - t0) * 1000)

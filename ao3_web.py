@@ -236,6 +236,18 @@ _ICONS: dict[str, str] = {
     "lock": '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
     "translate": '<path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/>',
     "close": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+    "logout": '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
+    "panel-left": '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>',
+    "eye": '<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
+    "eye-off": '<path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/>',
+    "refresh": '<path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/>',
+    "plus": '<path d="M12 5v14"/><path d="M5 12h14"/>',
+    "copy": '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+    "trash": '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
+    "rotate-ccw": '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
+    "type": '<polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/>',
+    "list": '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
+    "arrow-up": '<path d="m18 15-6-6-6 6"/>',
 }
 
 
@@ -244,6 +256,17 @@ def _svg(name: str, cls: str = "ui-icon") -> str:
     return (
         f'<svg class="{cls}" viewBox="0 0 24 24" width="18" height="18" fill="none" '
         f'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{body}</svg>'
+    )
+
+
+def _eye_toggle_btn(target_id: str = "", label: str = "显示或隐藏内容") -> str:
+    extra = f' id="{escape(target_id)}"' if target_id else ""
+    return (
+        f'<button type="button" class="input-icon-btn" data-pw-toggle{extra} '
+        f'aria-label="{escape(label)}" title="{escape(label)}" aria-pressed="false">'
+        f'<span data-eye-open>{_svg("eye")}</span>'
+        f'<span data-eye-closed hidden>{_svg("eye-off")}</span>'
+        f'</button>'
     )
 
 
@@ -272,7 +295,7 @@ def _rating_badge(tags: dict[str, tuple[str, ...]], record: dict | None = None) 
 def page(
     title: str, contents: str, *, detail: bool = False, dashboard: bool = False,
     reading: bool = False, auth_mode: str = "app", active_nav: str = "",
-    logout_proof: str = "", topbar_search: str = "", filter_toggle_html: str = "",
+    logout_proof: str = "", topbar_search: str = "",
 ) -> str:
     brand = home_url("all") if detail else "/"
     scripts = ['<script src="/reader.js"></script>']
@@ -307,7 +330,7 @@ def page(
 
     if auth_mode == "app":
         rail_links = "".join(
-            f'<a class="rail-link" href="{href}"'
+            f'<a class="rail-link" href="{href}" title="{label}"'
             f'{" aria-current=\"page\"" if active_nav == key else ""}>'
             f'{_svg(icon_name)}<span>{label}</span></a>'
             for key, href, label, _, icon_name in nav_items
@@ -328,12 +351,12 @@ def page(
             logout_btn = (
                 f'<form id="site-logout-form" class="top-nav-logout" method="post" action="/logout">'
                 f'{hidden_fields({"proof": logout_proof})}'
-                '<button class="top-link is-logout" type="submit" title="锁定并退出当前站点"'
+                '<button class="top-link is-logout" type="submit" title="退出当前登录会话"'
                 ' data-confirm-trigger="site"'
-                ' data-confirm-title="确认锁定当前站点？"'
-                ' data-confirm-body="退出后将锁定浏览界面，需重新输入站点访问密码才能进入。"'
-                ' data-confirm-ok="确认锁定站点">'
-                f'{_svg("lock")}<span>锁定</span></button></form>'
+                ' data-confirm-title="确认退出登录？"'
+                ' data-confirm-body="退出后需重新输入站点访问密码才能继续浏览。"'
+                ' data-confirm-ok="退出登录">'
+                f'{_svg("logout")}<span>退出登录</span></button></form>'
             )
             confirm_modal = """<div id="confirm-popover" class="confirm-popover" role="dialog" aria-labelledby="confirm-title" hidden>
   <p id="confirm-title" class="confirm-title"></p>
@@ -343,12 +366,15 @@ def page(
     <button class="button small danger" type="button" data-confirm-accept>确认</button>
   </div>
 </div>"""
-        rail_html = f"""<aside class="app-rail" aria-label="主导航侧栏">
+        rail_html = f"""<aside class="app-rail" id="app-rail" aria-label="主导航侧栏">
   <div class="rail-top">
-    <a class="rail-brand" href="{brand_href}">
-      <span class="rail-brand-mark">{_svg("brand")}</span>
-      <span class="rail-brand-text"><strong>Archive Vault</strong><small>AO3 个人典藏馆</small></span>
-    </a>
+    <div class="rail-head">
+      <a class="rail-brand" href="{brand_href}" title="Archive Vault · AO3 个人典藏馆">
+        <span class="rail-brand-mark">{_svg("brand")}</span>
+        <span class="rail-brand-text"><strong>Archive Vault</strong><small>AO3 个人典藏馆</small></span>
+      </a>
+      <button type="button" class="icon-btn rail-collapse-btn" id="app-rail-toggle" aria-label="折叠或展开导航栏" title="折叠或展开导航栏" aria-expanded="true">{_svg("panel-left")}</button>
+    </div>
     <nav class="top-nav" aria-label="主导航">{rail_links}</nav>
   </div>
   <div class="rail-foot">
@@ -376,7 +402,7 @@ def page(
     top_bar = (
         f'<header class="top"><div class="wrap top-row">'
         f'<div class="brand-group">{mobile_brand}{topbar_search}</div>'
-        f'<div class="top-actions">{filter_toggle_html}{density_switch}{theme_picker}{logout_btn}</div>'
+        f'<div class="top-actions">{density_switch}{theme_picker}{logout_btn}</div>'
         f'</div></header>'
     )
     if auth_mode == "app":
@@ -986,7 +1012,7 @@ def _schedule_form_html(
     <fieldset class="settings-group is-wide">
       <legend>阅读历史同步</legend>
       <div class="history-settings-stack">
-        <label class="inline-check"><input type="checkbox" name="sync_history" id="backup-sync-history" value="1"{' checked' if sync_history_checked else ''}><span>连同备份 AO3 阅读历史（History）</span></label>
+        <label class="toggle-switch"><input type="checkbox" name="sync_history" id="backup-sync-history" value="1"{' checked' if sync_history_checked else ''}><span class="switch-track" aria-hidden="true"></span><span>连同备份 AO3 阅读历史（History）</span></label>
         {history_auth_warn}
         <div class="history-mode-wrap" id="backup-history-options"{' hidden' if not sync_history_checked else ''}>
           <span class="field-label">历史记录抓取方式</span>
@@ -1076,8 +1102,8 @@ def _schedule_form_html(
           </label>
         </div>
         <div class="advanced-checks">
-          <label class="inline-check"><input type="checkbox" name="run_on_start" value="1"{' checked' if run_on_start_checked else ''}><span>容器启动后先执行一轮抓取</span></label>
-          <label class="inline-check"><input type="checkbox" name="prefer_ipv4" value="1"{' checked' if prefer_ipv4_checked else ''}><span>优先 IPv4 解析（规避部分代理 IPv6 超时）</span></label>
+          <label class="toggle-switch"><input type="checkbox" name="run_on_start" value="1"{' checked' if run_on_start_checked else ''}><span class="switch-track" aria-hidden="true"></span><span>容器启动后先执行一轮抓取</span></label>
+          <label class="toggle-switch"><input type="checkbox" name="prefer_ipv4" value="1"{' checked' if prefer_ipv4_checked else ''}><span class="switch-track" aria-hidden="true"></span><span>优先 IPv4 解析（规避部分代理 IPv6 超时）</span></label>
         </div>
       </details>
     </fieldset>
@@ -1561,7 +1587,6 @@ def _ao3_filter_sidebar_html(
     <div class="ao3-filter-title">{_svg("filter")}<h2>筛选与排序 (Filter)</h2></div>
     <div class="ao3-filter-head-actions">
       <a class="text-link" href="{reset_url}">重置</a>
-      <button type="button" class="icon-btn ao3-drawer-close" id="ao3-filter-close" aria-label="关闭筛选侧栏">{_svg("close")}</button>
     </div>
   </div>
   <form id="ao3-filter-form" class="ao3-filter-form" method="get" action="/">{hidden}
@@ -1607,8 +1632,7 @@ def _ao3_filter_sidebar_html(
       <button class="button primary full-w" type="submit">应用筛选与排序</button>
     </div>
   </form>
-</aside>
-<div id="ao3-filter-backdrop" class="ao3-filter-backdrop" hidden></div>"""
+</aside>"""
 
 
 def overview_html(
@@ -1936,13 +1960,6 @@ def overview_html(
         view=view, q=q, sort=sort, wip=wip, noted=noted,
         source_filter=source_filter, later=later,
     )
-    active_filter_cnt = _count_active_ao3_filters(af_for_sidebar)
-    filter_badge = f'<span class="filter-badge">{active_filter_cnt}</span>' if active_filter_cnt else ""
-    filter_toggle_btn = (
-        f'<button type="button" class="button small mobile-filter-btn" id="ao3-filter-open" '
-        f'aria-controls="ao3-filter-sidebar" aria-expanded="false">'
-        f'{_svg("filter")}<span>筛选</span>{filter_badge}</button>'
-    )
     return page("作品总览", f"""
 <div class="library-header">
   <div>
@@ -1959,7 +1976,7 @@ def overview_html(
     </section>
   </div>
   {sidebar_html}
-</div>""", dashboard=True, active_nav="overview", logout_proof=backup_proof(reader["id"]), filter_toggle_html=filter_toggle_btn)
+</div>""", dashboard=True, active_nav="overview", logout_proof=backup_proof(reader["id"]))
 
 
 def overview_row(
@@ -2483,32 +2500,45 @@ def article_html(
     summary = article.sections.get("作品简介", list(values.pop("作品简介", ())))
 
     rating_badge = _rating_badge(values, version.metadata)
-    quick_pills = []
-    for grp, cls in (("原作", "tag-group-fandoms"), ("关系标签", "tag-group-relationships"), ("角色标签", "tag-group-characters")):
-        for item in values.get(grp, ())[:3]:
-            quick_pills.append(f'<span class="side-tag {cls}">{filter_link(item, "tag", sort=sort_mode)}</span>')
-    quick_tags_html = f'<div class="side-quick-tags">{"".join(quick_pills)}</div>' if quick_pills else ""
-
-    field_rows = []
+    meta_rows: list[str] = []
     for label, items in values.items():
+        if not items:
+            continue
         if label in TAG_GROUPS:
+            slug = TAG_SLUGS.get(label, "")
+            cls = f' class="tag-group-{slug}"' if slug else ""
             links = "".join(f'<li>{filter_link(item, "tag", sort=sort_mode)}</li>' for item in items)
-            val_html = f'<ul class="tag-links" role="list">{links}</ul>'
+            badge = f"{rating_badge} " if (label == "分级" and rating_badge) else ""
+            val_html = f'{badge}<ul class="tag-links" role="list">{links}</ul>'
+            meta_rows.append(f'<div{cls}><dt>{label}</dt><dd>{val_html}</dd></div>')
         elif label == "字数" and len(items) == 1 and items[0].isdigit():
-            val_html = f"{int(items[0]):,} 字"
+            meta_rows.append(f'<div><dt>{label}</dt><dd class="meta-stat">{int(items[0]):,} 字</dd></div>')
         elif label == "章节" and len(items) == 1 and not items[0].endswith("章"):
-            val_html = f"{escape(items[0])} 章"
+            meta_rows.append(f'<div><dt>{label}</dt><dd class="meta-stat">{escape(items[0])} 章</dd></div>')
         else:
-            val_html = escape("、".join(items))
-        field_rows.append(f"<dt>{label}</dt><dd>{val_html}</dd>")
-    tags = "".join(field_rows)
+            meta_rows.append(f'<div><dt>{label}</dt><dd>{escape("、".join(items))}</dd></div>')
+    meta_rows.append(f'<div><dt>抓取时间</dt><dd class="meta-stat">{date_label(version.captured_at)}</dd></div>')
+    hidden = (f'<p class="muted ao3-hidden-note">抓取时 AO3 隐藏了{escape("、".join(article.hidden_fields))}。</p>'
+              if article.hidden_fields else "")
+    meta_box = (
+        f'<section class="ao3-work-meta" aria-label="作品元信息">'
+        f'<dl class="ao3-meta-dl">{"".join(meta_rows)}</dl>{hidden}</section>'
+    )
 
     total_chapters = len(article.chapters)
     catalog = "".join(f'<li><a href="#chapter_{index}">{escape(chapter_heading(chapter, index))}</a></li>'
                       for index, chapter in enumerate(article.chapters, 1))
-    toc_html = (f'<div class="side-card"><details class="about toc-details" id="toc" open>'
-                f'<summary>章节目录 · {total_chapters} 章</summary><ol class="toc-list">{catalog}</ol></details></div>'
-                if total_chapters > 1 else "")
+    toc_search = (
+        '<div class="toc-search-wrap"><input type="search" id="reader-toc-search" placeholder="筛选章节标题或序号…" autocomplete="off"></div>'
+        if total_chapters > 10 else ""
+    )
+    toc_popover = (
+        f'<div class="reader-popover reader-toc-popover" id="reader-toc-popover" role="dialog" aria-label="章节目录" hidden>'
+        f'<div class="reader-popover-head"><strong>章节目录 · {total_chapters} 章</strong>'
+        f'<button type="button" class="icon-btn" id="reader-toc-close" aria-label="关闭目录">{_svg("close")}</button></div>'
+        f'{toc_search}<ol class="toc-list" id="reader-toc-list">{catalog}</ol></div>'
+        if total_chapters > 1 else ""
+    )
 
     def note(label: str, nodes: Fragment, heading: str = "h3", *, overline: str = "", prefix: str = "") -> str:
         if not nodes:
@@ -2539,18 +2569,56 @@ def article_html(
             availability = (f'<p class="notice is-info">正在阅读历史存档（第 {pos} / {total} 版）。'
                             f' <a class="text-link" href="{latest_url}">阅读最新版</a>'
                             f' <a class="text-link" href="{cmp_url}#comparison">与最新版比较</a></p>')
-    hidden = (f'<p class="muted">抓取时 AO3 隐藏了{escape("、".join(article.hidden_fields))}。</p>'
-              if article.hidden_fields else "")
     dl_menu = download_menu(wid, version.id, has_article=True, formats=version.files.keys())
-    bottom_nav = (
-        f'<nav class="reader-bottom-nav" id="reader-bottom-nav" aria-label="章节导航">'
-        f'<a class="button small nav-prev is-disabled" id="reader-prev-btn" href="#chapter_1" aria-disabled="true" tabindex="-1">← 上一章</a>'
-        f'<button type="button" class="button small nav-toc" id="reader-toc-btn">目录 <span id="reader-chapter-indicator" class="muted">1 / {total_chapters}</span></button>'
-        f'<a class="button small nav-next" id="reader-next-btn" href="#chapter_2">下一章 →</a>'
-        f'</nav>'
-        if total_chapters > 1 else ""
-    )
-    fab_cls = "reader-fab has-bottom-nav" if total_chapters > 1 else "reader-fab"
+
+    prefs_popover = f"""<div class="reader-popover reader-prefs-popover" id="reader-prefs-popover" role="dialog" aria-label="阅读排版与护眼设置" hidden>
+  <div class="reader-popover-head">
+    <strong>排版与护眼</strong>
+    <button type="button" class="icon-btn" id="reader-prefs-close" aria-label="关闭排版面板">{_svg("close")}</button>
+  </div>
+  <div class="reader-eye-pills" role="group" aria-label="快捷阅读底色">
+    <button type="button" class="eye-pill" data-eye-theme="day">纸白</button>
+    <button type="button" class="eye-pill" data-eye-theme="sepia">羊皮纸</button>
+    <button type="button" class="eye-pill" data-eye-theme="night">夜间</button>
+  </div>
+  <div class="reader-prefs">
+    <label><span>字体</span><select id="reader-font">
+      <option value="sans">现代黑体</option><option value="wenkai">霞鹜文楷（屏显）</option>
+      <option value="misans">MiSans（小米兰亭）</option>
+      <option value="serif">优雅衬线</option><option value="kaiti">系统楷体</option>
+      <option value="system">系统默认</option>
+    </select></label>
+    <label><span>字号</span><select id="reader-size">
+      <option value="small">小</option><option value="medium">标准</option>
+      <option value="large">大</option><option value="xlarge">特大</option>
+    </select></label>
+    <label><span>栏宽</span><select id="reader-width">
+      <option value="narrow">适中</option><option value="medium">宽幅</option>
+      <option value="wide">满屏</option>
+    </select></label>
+  </div>
+</div>"""
+
+    if total_chapters > 1:
+        floating_nav = f"""<div class="reader-dock-wrap" id="reader-dock-wrap">
+  {toc_popover}
+  <nav class="reader-bottom-nav" id="reader-bottom-nav" aria-label="章节与阅读快捷控制">
+    <a class="button small nav-prev is-disabled" id="reader-prev-btn" href="#chapter_1" aria-disabled="true" tabindex="-1">← 上一章</a>
+    <button type="button" class="button small nav-toc" id="reader-toc-btn" aria-expanded="false" aria-controls="reader-toc-popover">{_svg("list")}<span>目录</span><span id="reader-chapter-indicator" class="muted">1 / {total_chapters}</span></button>
+    <a class="button small nav-next" id="reader-next-btn" href="#chapter_2">下一章 →</a>
+    <span class="dock-sep" aria-hidden="true"></span>
+    <button type="button" class="icon-btn" id="reader-prefs-dock-btn" aria-label="排版与护眼设置" title="排版与护眼" aria-expanded="false" aria-controls="reader-prefs-popover">{_svg("type")}</button>
+    <button type="button" class="icon-btn" id="reader-top-btn" aria-label="回到顶部" title="回到顶部">{_svg("arrow-up")}</button>
+  </nav>
+</div>"""
+    else:
+        floating_nav = (
+            '<div class="reader-mini-dock" aria-label="阅读快捷导航">'
+            f'<button type="button" class="icon-btn" id="reader-prefs-dock-btn" aria-label="排版与护眼设置" title="排版与护眼" aria-expanded="false" aria-controls="reader-prefs-popover">{_svg("type")}</button>'
+            f'<button type="button" class="icon-btn" id="reader-top-btn" aria-label="回到顶部" title="回到顶部">{_svg("arrow-up")}</button>'
+            '</div>'
+        )
+
     summary_block = note("作品简介", summary, "h2", overline="SUMMARY", prefix="meta.summary")
     start_note_block = note("作品首注", article.sections.get("作品首注", []), "h2", overline="AUTHOR'S NOTE", prefix="meta.start_notes")
     front_cls = "front-matter-grid is-pair" if (summary_block and start_note_block) else "front-matter-grid"
@@ -2598,9 +2666,6 @@ def article_html(
       <a class="text-link" href="{escape(tr_base)}/md?translated=1">导出译文 (.md)</a>
       <a class="text-link" href="{escape(tr_base)}/md?bilingual=1">导出双语 (.md)</a>
     </span>
-    <details class="ai-glossary-inline"><summary>临时术语备注</summary>
-      <textarea id="ai-tr-glossary" rows="2" placeholder="每行一条，例如：Sherlock=夏洛克">{escape(active_prof.glossary_notes if active_prof else "")}</textarea>
-    </details>
   </div>
   <p class="ai-bar-progress muted" id="ai-tr-progress" hidden></p>
 </section>"""
@@ -2609,51 +2674,18 @@ def article_html(
 <nav class="breadcrumbs reader-breadcrumbs">
   <div class="crumb-links"><a href="{overview_url}">← 作品总览</a><span aria-hidden="true">/</span>
   <a href="{versions_url}">版本与差异</a><span aria-hidden="true">/</span><span>正文阅读</span></div>
-  <div class="crumb-meta"><span class="muted">抓取 {date_label(version.captured_at)}</span>
-  <button type="button" class="button small sidebar-toggle" id="reader-sidebar-toggle" title="收起或展开左侧书案栏">⇤ 收起侧栏</button></div>
+  <div class="crumb-meta">
+    {dl_menu}
+    <a class="button small" href="https://archiveofourown.org/works/{wid}" rel="noreferrer" target="_blank">AO3 #{wid} ↗</a>
+    <button type="button" class="button small" id="reader-prefs-top-btn" aria-label="排版与护眼设置" aria-expanded="false" aria-controls="reader-prefs-popover">{_svg("type")}<span>排版</span></button>
+  </div>
 </nav>
-<div class="desk-grid">
-  <aside class="desk-sidebar" id="reader-sidebar" aria-label="阅读书案侧栏">
-    <div class="side-card">
-      <div class="side-work-head">{rating_badge}<strong class="side-work-title">{escape(title)}</strong></div>
-      <p class="muted side-work-author">{author}</p>
-      {quick_tags_html}
-      <div class="reader-actions side-actions">{dl_menu}<a class="button" href="{versions_url}">版本与差异</a></div>
-      <details class="about side-details"><summary>作品资料</summary>{hidden}<dl class="article-fields">{tags}</dl></details>
-    </div>
-    {toc_html}
-    <div class="side-card">
-      <div class="overline-label">TYPOGRAPHY · 排版与护眼</div>
-      <div class="reader-eye-pills" role="group" aria-label="快捷阅读底色">
-        <button type="button" class="eye-pill" data-eye-theme="day">纸白</button>
-        <button type="button" class="eye-pill" data-eye-theme="sepia">羊皮纸护眼</button>
-        <button type="button" class="eye-pill" data-eye-theme="night">夜间深色</button>
-      </div>
-      <div class="reader-prefs">
-        <label><span>字体</span><select id="reader-font">
-          <option value="sans">现代黑体</option><option value="wenkai">霞鹜文楷（屏显）</option>
-          <option value="misans">MiSans（小米兰亭）</option>
-          <option value="serif">优雅衬线</option><option value="kaiti">系统楷体</option>
-          <option value="system">系统默认</option>
-        </select></label>
-        <label><span>字号</span><select id="reader-size">
-          <option value="small">小</option><option value="medium">标准</option>
-          <option value="large">大</option><option value="xlarge">特大</option>
-        </select></label>
-        <label><span>栏宽</span><select id="reader-width">
-          <option value="narrow">适中</option><option value="medium">宽幅</option>
-          <option value="wide">满屏</option>
-        </select></label>
-      </div>
-    </div>
-  </aside>
-  <article class="article reader-sheet-wide" id="reader-article-root" data-tr-view="original">
-    <header class="reader-head-compact">
-      <div class="reader-title-row">
-        <h1 data-tkey="meta.title">{escape(title)}</h1>
-        <p class="muted article-author">{author}</p>
-      </div>
-      <a class="text-link muted" href="https://archiveofourown.org/works/{wid}" rel="noreferrer" target="_blank">AO3 #{wid} ↗</a>
+<div class="reader-shell">
+  <article class="article reader-ao3-sheet" id="reader-article-root" data-tr-view="original">
+    {meta_box}
+    <header class="ao3-preface">
+      <h1 data-tkey="meta.title">{escape(title)}</h1>
+      <p class="muted article-author">{author}</p>
     </header>
     {ai_bar_html}
     {availability}
@@ -2661,8 +2693,8 @@ def article_html(
     {''.join(chapters)}{note("作品尾注", article.sections.get("作品尾注", []), "h2", overline="AFTERWORD", prefix="meta.end_notes")}
   </article>
 </div>
-{bottom_nav}
-<div class="{fab_cls}" aria-label="阅读快捷导航"><button type="button" class="button small" id="reader-top-btn">↑ 顶部</button></div>"""
+{prefs_popover}
+{floating_nav}"""
     return page(title, contents, detail=True, reading=True, logout_proof=logout_proof)
 
 
@@ -2727,8 +2759,11 @@ def _ao3_cred_fields(
       <input name="ao3_user" value="{escape(ao3_user)}" autocomplete="username" placeholder="AO3 账号用户名">
     </label>
     <label><span class="field-label">AO3 密码</span>
-      <input type="password" name="ao3_password" value="" autocomplete="current-password"
-             placeholder="{escape(pw_placeholder)}" data-has-saved="{1 if has_saved_password else 0}">
+      <div class="input-adorn">
+        <input type="password" name="ao3_password" value="" autocomplete="current-password"
+               placeholder="{escape(pw_placeholder)}" data-has-saved="{1 if has_saved_password else 0}">
+        {_eye_toggle_btn(label="显示或隐藏 AO3 密码")}
+      </div>
       <small data-ao3-pw-hint></small>
     </label>
   </div>
@@ -2746,7 +2781,10 @@ def login_html(proof_token: str, *, next_url: str = "/", error: str = "") -> str
     {err_html}
     <form class="auth-form" method="post" action="/login">{fields}
       <label><span class="field-label">站点访问密码</span>
-        <input type="password" name="password" required autofocus autocomplete="current-password" placeholder="输入站点访问密码">
+        <div class="input-adorn">
+          <input type="password" name="password" required autofocus autocomplete="current-password" placeholder="输入站点访问密码">
+          {_eye_toggle_btn(label="显示或隐藏密码")}
+        </div>
       </label>
       <div class="auth-actions">
         <button class="button primary" type="submit">登录</button>
@@ -2759,7 +2797,7 @@ def login_html(proof_token: str, *, next_url: str = "/", error: str = "") -> str
 def setup_html(proof_token: str, *, has_existing_data: bool = False, error: str = "") -> str:
     err_html = f'<p class="warning notice" role="alert">{escape(error)}</p>' if error else ""
     upgrade_hint = (
-        '<p class="notice is-info">检测到已有归档数据或环境变量配置。请先设置站点访问密码完成锁定；原有配置进入后会自动保留并可继续调整。</p>'
+        '<p class="notice is-info">检测到已有归档数据或环境变量配置。请先设置站点访问密码完成保护；原有配置进入后会自动保留并可继续调整。</p>'
         if has_existing_data else ""
     )
     fields = hidden_fields({"proof": proof_token})
@@ -2767,7 +2805,7 @@ def setup_html(proof_token: str, *, has_existing_data: bool = False, error: str 
 <section class="auth-shell">
   <div class="auth-card">
     <h1>欢迎使用 AO3 书签备份</h1>
-    <p class="muted">首次使用请先设置全站访问密码锁定站点。进入主页后，可在总览设置抓取用户名，并在「账号安全」中配置与在线校验 AO3 登录凭据。</p>
+    <p class="muted">首次使用请先设置全站访问密码。进入主页后，可在总览设置抓取用户名，并在「系统设置」中配置 AO3 凭据与 AI 翻译。</p>
     {upgrade_hint}{err_html}
     <form class="auth-form" method="post" action="/setup">{fields}
       <label><span class="field-label">初始化口令（Setup Token）</span>
@@ -2775,11 +2813,17 @@ def setup_html(proof_token: str, *, has_existing_data: bool = False, error: str 
         <small>请查看容器启动日志（[SETUP] 行）</small>
       </label>
       <label><span class="field-label">设置站点访问密码</span>
-        <input type="password" name="web_password" minlength="6" required autocomplete="new-password" placeholder="至少 6 位字符">
+        <div class="input-adorn">
+          <input type="password" name="web_password" minlength="6" required autocomplete="new-password" placeholder="至少 6 位字符">
+          {_eye_toggle_btn(label="显示或隐藏密码")}
+        </div>
         <small>用于保护整站阅读、导出与设置页面</small>
       </label>
       <label><span class="field-label">确认站点访问密码</span>
-        <input type="password" name="web_password_confirm" minlength="6" required autocomplete="new-password" placeholder="再次输入站点访问密码">
+        <div class="input-adorn">
+          <input type="password" name="web_password_confirm" minlength="6" required autocomplete="new-password" placeholder="再次输入站点访问密码">
+          {_eye_toggle_btn(label="显示或隐藏确认密码")}
+        </div>
       </label>
       <div class="auth-actions">
         <button class="button primary" type="submit">完成密码设置并进入主页</button>
@@ -2802,19 +2846,25 @@ def _ai_translation_card_html(archive: Archive, proof_val: str) -> str:
     config_json = json.dumps(t_settings.to_public_dict(), ensure_ascii=False)
     presets_json = json.dumps(ao3_translate.PROVIDER_PRESETS, ensure_ascii=False)
     default_prompt = ao3_translate.DEFAULT_SYSTEM_PROMPT
-    preset_opts = "".join(
-        f'<option value="{escape(k)}">{escape(v["label"])}</option>'
-        for k, v in ao3_translate.PROVIDER_PRESETS.items()
-    )
     proto_opts = "".join(
         f'<option value="{p}">{lbl}</option>'
         for p, lbl in (
-            ("openai_compatible", "OpenAI 兼容 (Chat Completions)"),
-            ("anthropic", "Anthropic (Messages)"),
-            ("gemini", "Google Gemini (generateContent)"),
+            ("openai_compatible", "OpenAI 兼容"),
+            ("anthropic", "Anthropic"),
+            ("gemini", "Google Gemini"),
         )
     )
-    return f"""<section class="account-card is-full" id="ai-settings-root"
+    thinking_opts = "".join(
+        f'<option value="{val}">{lbl}</option>'
+        for val, lbl in (
+            ("off", "关闭（默认）"),
+            ("minimal", "极低 (Minimal)"),
+            ("low", "低 (Low)"),
+            ("medium", "中 (Medium)"),
+            ("high", "高 (High)"),
+        )
+    )
+    return f"""<section class="account-card" id="ai-settings-root"
   data-proof="{escape(proof_val)}"
   data-ai-config="{escape(config_json)}"
   data-ai-presets="{escape(presets_json)}"
@@ -2822,150 +2872,94 @@ def _ai_translation_card_html(archive: Archive, proof_val: str) -> str:
   <div class="account-card-head">
     <div>
       <h2>AI 翻译设置</h2>
-      <p class="muted">自定义大语言模型服务商与参数；API Key 使用本地密钥文件 Fernet 加密存储，永不暴露给浏览器。</p>
+      <p class="muted">自定义大模型服务商与多套配置；API Key 本地加密保存。</p>
     </div>
-    <label class="inline-switch">
+    <label class="toggle-switch">
       <input type="checkbox" id="ai-enabled"{' checked' if t_settings.enabled else ''}>
-      <span>启用 AI 翻译</span>
+      <span class="switch-track" aria-hidden="true"></span>
+      <span>启用翻译</span>
     </label>
   </div>
 
-  <div class="ai-global-grid">
-    <div class="ai-mode-group" role="radiogroup" aria-label="AI 翻译时机模式">
+  <div class="ai-global-row">
+    <div class="ai-mode-group" role="radiogroup" aria-label="翻译时机">
       <label class="ai-mode-card">
         <input type="radio" name="ai_mode" value="on_demand"{' checked' if t_settings.mode == 'on_demand' else ''}>
         <div>
-          <strong>仅阅读页一次性翻译</strong>
-          <small>后台抓取时不消耗额度；在阅读页点击即可即时翻译，并提供「保存译文到本地」按钮按需留存。</small>
+          <strong>阅读页按需翻译</strong>
+          <small>点击即时翻译，可手动保存译文</small>
         </div>
       </label>
       <label class="ai-mode-card">
         <input type="radio" name="ai_mode" value="on_capture"{' checked' if t_settings.mode == 'on_capture' else ''}>
         <div>
-          <strong>抓取时自动翻译并储存翻译件</strong>
-          <small>书签新作品或章节更新入库时自动按章翻译并存入 SQLite，阅读页打开即可离线阅读或双语对照。</small>
+          <strong>抓取时自动翻译存库</strong>
+          <small>新作品或更新章节自动翻译并储存</small>
         </div>
       </label>
     </div>
-
-    <div class="settings-fields is-three">
-      <label><span class="field-label">目标语言</span>
-        <input type="text" id="ai-target-lang" value="{escape(t_settings.target_lang)}" placeholder="简体中文">
-      </label>
-      <label><span class="field-label">抓取自动翻译字数上限保护</span>
-        <span class="input-unit"><input type="number" id="ai-max-words" min="0" step="1000" value="{t_settings.max_work_words}"><span>字</span></span>
-        <small>仅限制后台自动翻译防刷额度（0 = 不限）</small>
-      </label>
-      <div class="ai-global-checks">
-        <label class="inline-check"><input type="checkbox" id="ai-skip-same"{' checked' if t_settings.skip_same_language else ''}><span>跳过已是目标语言的作品</span></label>
-        <label class="inline-check"><input type="checkbox" id="ai-tr-meta"{' checked' if t_settings.translate_metadata else ''}><span>同步翻译标题、简介与附注</span></label>
-        <label class="inline-check"><input type="checkbox" id="ai-tr-hist"{' checked' if t_settings.translate_history_only else ''}><span>自动翻译「仅阅读历史」作品</span></label>
-      </div>
-    </div>
+    <label class="ai-target-lang-field"><span class="field-label">目标语言</span>
+      <input type="text" id="ai-target-lang" value="{escape(t_settings.target_lang)}" placeholder="简体中文">
+    </label>
   </div>
 
-  <div class="ai-profiles-layout">
-    <div class="ai-profiles-bar">
-      <div class="ai-profiles-bar-head">
-        <span class="field-label">已保存服务商配置</span>
-        <div class="ai-profiles-btns">
-          <button type="button" class="button small" id="ai-prof-add">+ 新建配置</button>
-          <button type="button" class="button small" id="ai-prof-clone">复制当前</button>
-          <button type="button" class="button small danger-outline" id="ai-prof-del">删除</button>
-        </div>
+  <div class="ai-profiles-bar">
+    <div class="ai-profiles-bar-head">
+      <span class="field-label">服务商配置</span>
+      <div class="ai-profiles-btns">
+        <button type="button" class="icon-btn" id="ai-prof-add" aria-label="新建配置" title="新建配置">{_svg("plus")}</button>
+        <button type="button" class="icon-btn" id="ai-prof-clone" aria-label="复制当前配置" title="复制当前配置">{_svg("copy")}</button>
+        <button type="button" class="icon-btn is-danger" id="ai-prof-del" aria-label="删除当前配置" title="删除当前配置">{_svg("trash")}</button>
       </div>
-      <div id="ai-profiles-list" class="ai-profiles-list" role="listbox" aria-label="服务商配置列表"></div>
+    </div>
+    <div id="ai-profiles-list" class="ai-profiles-list" role="listbox" aria-label="已保存服务商配置"></div>
+  </div>
+
+  <div class="ai-profile-editor" id="ai-profile-editor">
+    <div class="settings-fields">
+      <label><span class="field-label">名称</span>
+        <input type="text" id="ai-prof-name" placeholder="例如：DeepSeek / Gemini">
+      </label>
+      <label><span class="field-label">协议</span>
+        <select id="ai-prof-protocol">{proto_opts}</select>
+      </label>
+      <label><span class="field-label">API 地址</span>
+        <input type="url" id="ai-prof-url" placeholder="https://api.openai.com/v1">
+      </label>
+      <label><span class="field-label">API Key</span>
+        <div class="input-adorn">
+          <input type="password" id="ai-prof-apikey" autocomplete="off" placeholder="输入 API Key（本地模型可留空）">
+          {_eye_toggle_btn("ai-key-eye", "显示或隐藏 API Key")}
+          <button type="button" class="input-icon-btn is-danger" id="ai-prof-clear-key-btn" aria-label="清除已保存的 API Key" title="清除已保存的 API Key" hidden>{_svg("trash")}</button>
+        </div>
+        <small id="ai-prof-key-hint">未设置密钥；输入后将在服务端加密存储。</small>
+      </label>
+      <label><span class="field-label">模型名称</span>
+        <div class="ai-model-combo">
+          <div class="input-adorn">
+            <input type="text" id="ai-prof-model" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="ai-model-dropdown" placeholder="输入或点击右侧拉取模型列表">
+            <button type="button" class="input-icon-btn" id="ai-fetch-models-btn" aria-label="拉取可用模型" title="从服务端拉取模型列表">{_svg("refresh")}</button>
+          </div>
+          <ul class="ai-model-dropdown" id="ai-model-dropdown" role="listbox" hidden></ul>
+        </div>
+      </label>
+      <label><span class="field-label">思考等级</span>
+        <select id="ai-prof-thinking">{thinking_opts}</select>
+      </label>
     </div>
 
-    <div class="ai-profile-editor" id="ai-profile-editor">
-      <div class="settings-fields is-three">
-        <label><span class="field-label">快速填充预设</span>
-          <select id="ai-preset-select"><option value="">-- 选择常见服务商预设 --</option>{preset_opts}</select>
-        </label>
-        <label><span class="field-label">配置名称</span>
-          <input type="text" id="ai-prof-name" placeholder="例如：DeepSeek 日常翻译">
-        </label>
-        <label><span class="field-label">接口协议</span>
-          <select id="ai-prof-protocol">{proto_opts}</select>
-        </label>
-      </div>
+    <label class="ai-prompt-field">
+      <span class="field-label">系统提示词
+        <button type="button" class="icon-btn is-sm" id="ai-reset-prompt-btn" aria-label="恢复默认提示词" title="恢复默认提示词">{_svg("rotate-ccw")}</button>
+      </span>
+      <textarea id="ai-prof-prompt" rows="4" placeholder="留空将使用内置文学翻译提示词"></textarea>
+    </label>
 
-      <div class="settings-fields">
-        <label><span class="field-label">API Base URL</span>
-          <input type="url" id="ai-prof-url" placeholder="https://api.openai.com/v1">
-        </label>
-        <label><span class="field-label">模型名称 (Model)</span>
-          <div class="ai-model-row">
-            <input type="text" id="ai-prof-model" list="ai-models-datalist" placeholder="例如：gpt-4o-mini / deepseek-chat">
-            <button type="button" class="button small" id="ai-fetch-models-btn">拉取模型</button>
-          </div>
-          <datalist id="ai-models-datalist"></datalist>
-        </label>
-      </div>
-
-      <div class="settings-fields">
-        <label><span class="field-label">API Key</span>
-          <div class="pw-input-wrap">
-            <input type="password" id="ai-prof-apikey" autocomplete="off" placeholder="输入 API Key（本地 Ollama 可留空）">
-            <button type="button" class="button small pw-eye-btn" id="ai-key-eye" aria-label="显示或隐藏 API Key">显示</button>
-          </div>
-          <small id="ai-prof-key-hint">未设置密钥；输入后将在服务端 Fernet 加密存储。</small>
-        </label>
-        <div class="ai-key-clear-wrap">
-          <label class="inline-check"><input type="checkbox" id="ai-prof-clear-key"><span>清除此配置已保存的 API Key</span></label>
-        </div>
-      </div>
-
-      <div class="settings-fields is-three">
-        <label><span class="field-label">Temperature</span>
-          <input type="number" id="ai-prof-temp" min="0" max="2" step="0.05" value="0.3">
-        </label>
-        <label><span class="field-label">Top P（留空使用默认）</span>
-          <input type="number" id="ai-prof-topp" min="0" max="1" step="0.05" placeholder="默认">
-        </label>
-        <label><span class="field-label">单次 Max Tokens</span>
-          <input type="number" id="ai-prof-maxtok" min="256" max="65536" step="256" value="4096">
-        </label>
-        <label><span class="field-label">单批分段字符上限</span>
-          <input type="number" id="ai-prof-chunk" min="400" max="16000" step="200" value="2800">
-          <small>超长章节按段切分防截断</small>
-        </label>
-        <label><span class="field-label">滑动衔接参考段数</span>
-          <input type="number" id="ai-prof-ctx" min="0" max="8" step="1" value="3">
-          <small>附带前文结尾译文保持指代连贯</small>
-        </label>
-        <label><span class="field-label">请求超时（秒）</span>
-          <input type="number" id="ai-prof-timeout" min="10" max="600" step="5" value="120">
-        </label>
-      </div>
-
-      <div class="settings-fields">
-        <label><span class="field-label">系统提示词 (System Prompt) <button type="button" class="text-link" id="ai-reset-prompt-btn">恢复默认提示词</button></span>
-          <textarea id="ai-prof-prompt" rows="4" placeholder="留空将使用内置同人文学专业翻译提示词"></textarea>
-        </label>
-        <label><span class="field-label">自定义术语 / 人名对照备注（可选）</span>
-          <textarea id="ai-prof-glossary" rows="4" placeholder="每行一条，例如：&#10;Sherlock=夏洛克&#10;221B Baker Street=贝克街 221B"></textarea>
-        </label>
-      </div>
-
-      <details class="advanced-settings">
-        <summary>高级请求参数（自定义 Headers / Body JSON）</summary>
-        <div class="settings-fields">
-          <label><span class="field-label">Extra Headers (JSON 对象)</span>
-            <textarea id="ai-prof-headers" rows="2" placeholder='{{"HTTP-Referer": "https://localhost"}}'></textarea>
-          </label>
-          <label><span class="field-label">Extra Body (JSON 对象)</span>
-            <textarea id="ai-prof-body" rows="2" placeholder='{{"reasoning_effort": "low"}}'></textarea>
-          </label>
-        </div>
-      </details>
-
-      <div id="ai-settings-feedback" class="notice" role="status" hidden></div>
-      <div class="auth-actions is-split">
-        <button type="button" class="button" id="ai-test-btn">测试连接</button>
-        <div class="auth-actions-end">
-          <button type="button" class="button primary" id="ai-save-btn">保存 AI 翻译配置</button>
-        </div>
+    <div id="ai-settings-feedback" class="notice" role="status" hidden></div>
+    <div class="auth-actions is-split">
+      <button type="button" class="button" id="ai-test-btn">测试连接</button>
+      <div class="auth-actions-end">
+        <button type="button" class="button primary" id="ai-save-btn">保存配置</button>
       </div>
     </div>
   </div>
@@ -2975,6 +2969,7 @@ def _ai_translation_card_html(archive: Archive, proof_val: str) -> str:
 def account_html(
     archive: Archive, reader: dict, *, creds_status: dict, notice: str = "", error: str = "",
     auth_mode: str = "", ao3_user: str = "", cred_job: dict | None = None,
+    active_tab: str = "",
 ) -> str:
     proof_val = backup_proof(reader["id"])
     proof_field = hidden_fields({"proof": proof_val})
@@ -2982,6 +2977,15 @@ def account_html(
     default_mode = creds_status["auth_mode"] or ("encrypted" if env_creds else "public")
     effective_mode = auth_mode if auth_mode in AO3_AUTH_MODES else default_mode
     effective_user = ao3_user or creds_status["user"] or os.environ.get("AO3_USER", "").strip()
+
+    tab = active_tab if active_tab in {"ai", "ao3", "appearance", "security"} else ""
+    if not tab:
+        if notice == "password":
+            tab = "security"
+        elif notice in {"credentials", "credentials_verified", "ao3_logout"} or error or auth_mode or ao3_user:
+            tab = "ao3"
+        else:
+            tab = "ai"
 
     badge_cls, badge_text = _ao3_status_badge(creds_status, env_creds)
     status_pill = f'<span id="ao3-cred-badge" class="cred-badge {badge_cls}".rstrip()>{escape(badge_text)}</span>'
@@ -3019,102 +3023,145 @@ def account_html(
     )
     ai_card = _ai_translation_card_html(archive, proof_val)
 
-    return page("系统设置与账号安全", f"""
+    tab_defs = (
+        ("ai", "AI 翻译"),
+        ("ao3", "AO3 凭据"),
+        ("appearance", "阅读与外观"),
+        ("security", "站点安全"),
+    )
+    tabs_nav = "".join(
+        f'<button type="button" class="settings-tab{" is-active" if key == tab else ""}" '
+        f'role="tab" data-settings-tab="{key}" aria-selected="{"true" if key == tab else "false"}">{label}</button>'
+        for key, label in tab_defs
+    )
+
+    return page("系统设置", f"""
 <div class="page-heading">
   <div>
-    <h1>系统设置与账号安全</h1>
-    <p class="muted">管理 AI 大模型翻译配置、AO3 登录凭据、站点访问密码与阅读偏好。</p>
+    <h1>系统设置</h1>
+    <p class="muted">分类管理 AI 翻译、AO3 抓取凭据、外观偏好与站点安全。</p>
   </div>
 </div>
-{msg_html}{env_tip}
-<div class="account-grid">
-  {ai_card}
-  <section class="account-card">
-    <div class="account-card-head">
-      <h2>AO3 抓取凭据</h2>
-      {status_pill}
-    </div>
-    <p class="muted">仅公开模式无需登录；使用账号凭据时，保存前必须完成 AO3 在线校验（若触发 429 限流或超时会在下方实时显示重试进度）。</p>
-    <form class="auth-form" method="post" action="/account" data-ao3-cred-form
-          data-cred-job-state="{escape(job_state)}">{proof_field}
-      <input type="hidden" name="action" value="credentials">
-      {cred_fields}
-      <div id="ao3-cred-live" class="{live_cls}"{live_attr}>
-        <span class="cred-live-dot" aria-hidden="true"></span>
-        <span data-cred-live-text>{escape(job_msg)}</span>
+<div class="settings-stage">
+  <div class="settings-tabs" role="tablist" aria-label="系统设置分类">{tabs_nav}</div>
+  {msg_html}{env_tip}
+
+  <div class="settings-panel" data-settings-panel="ai" role="tabpanel"{' hidden' if tab != 'ai' else ''}>
+    {ai_card}
+  </div>
+
+  <div class="settings-panel" data-settings-panel="ao3" role="tabpanel"{' hidden' if tab != 'ao3' else ''}>
+    <section class="account-card">
+      <div class="account-card-head">
+        <div>
+          <h2>AO3 抓取凭据</h2>
+          <p class="muted">仅公开模式无需登录；使用账号凭据时，保存前需完成 AO3 在线校验。</p>
+        </div>
+        {status_pill}
       </div>
-      <div class="auth-actions is-split">
-        <button class="button danger-outline" type="submit" form="ao3-logout-form"
-                data-ao3-logout-btn{' hidden' if (not ao3_logged_in or is_running) else ''}
-                data-confirm-trigger="ao3"
-                data-confirm-title="确认退出 AO3 账号？"
-                data-confirm-body="将清除已保存的 AO3 凭据与本地 Cookie 并切回仅公开模式；已备份的作品数据不会删除。"
-                data-confirm-ok="确认退出 AO3">退出 AO3 账号</button>
-        <div class="auth-actions-end">
-          <button class="button" type="button" data-cred-cancel{' hidden' if not is_running else ''}>取消校验</button>
-          <button class="button primary" type="submit" data-cred-submit{' disabled' if is_running else ''}>{'校验中…' if is_running else ('保存设置' if effective_mode == 'public' else '保存并校验')}</button>
+      <form class="auth-form" method="post" action="/account" data-ao3-cred-form
+            data-cred-job-state="{escape(job_state)}">{proof_field}
+        <input type="hidden" name="action" value="credentials">
+        {cred_fields}
+        <div id="ao3-cred-live" class="{live_cls}"{live_attr}>
+          <span class="cred-live-dot" aria-hidden="true"></span>
+          <span data-cred-live-text>{escape(job_msg)}</span>
+        </div>
+        <div class="auth-actions is-split">
+          <button class="button danger-outline" type="submit" form="ao3-logout-form"
+                  data-ao3-logout-btn{' hidden' if (not ao3_logged_in or is_running) else ''}
+                  data-confirm-trigger="ao3"
+                  data-confirm-title="确认退出 AO3 账号？"
+                  data-confirm-body="将清除已保存的 AO3 凭据与本地 Cookie 并切回仅公开模式；已备份的作品数据不会删除。"
+                  data-confirm-ok="确认退出 AO3">退出 AO3 账号</button>
+          <div class="auth-actions-end">
+            <button class="button" type="button" data-cred-cancel{' hidden' if not is_running else ''}>取消校验</button>
+            <button class="button primary" type="submit" data-cred-submit{' disabled' if is_running else ''}>{'校验中…' if is_running else ('保存设置' if effective_mode == 'public' else '保存并校验')}</button>
+          </div>
+        </div>
+      </form>
+      <form id="ao3-logout-form" method="post" action="/account/ao3-logout" hidden>{proof_field}</form>
+    </section>
+  </div>
+
+  <div class="settings-panel" data-settings-panel="appearance" role="tabpanel"{' hidden' if tab != 'appearance' else ''}>
+    <section class="account-card">
+      <div class="account-card-head">
+        <div>
+          <h2>阅读与外观</h2>
+          <p class="muted">本地即时生效，不影响他人或服务端配置。</p>
         </div>
       </div>
-    </form>
-    <form id="ao3-logout-form" method="post" action="/account/ao3-logout" hidden>{proof_field}</form>
-  </section>
-  <section class="account-card">
-    <div class="account-card-head">
-      <h2>站点访问密码</h2>
-    </div>
-    <p class="muted">用于保护整个归档站点的阅读与管理界面。修改密码后，其他浏览器和设备需重新登录。</p>
-    <form class="auth-form" method="post" action="/account">{proof_field}
-      <input type="hidden" name="action" value="password">
-      <label><span class="field-label">当前访问密码</span>
-        <input type="password" name="current_password" required autocomplete="current-password" placeholder="输入当前密码">
-      </label>
-      <label><span class="field-label">新访问密码</span>
-        <input type="password" name="new_password" minlength="6" required autocomplete="new-password" placeholder="至少 6 位字符">
-      </label>
-      <label><span class="field-label">确认新密码</span>
-        <input type="password" name="confirm_password" minlength="6" required autocomplete="new-password" placeholder="再次输入新密码">
-      </label>
-      <div class="auth-actions">
-        <button class="button primary" type="submit">更新站点密码</button>
+      <div class="settings-fields">
+        <label><span class="field-label">站点配色主题</span>
+          <select id="settings-theme-mirror">
+            <option value="system">跟随系统</option>
+            <option value="day">纸面典藏（Archive Vault）</option>
+            <option value="sepia">羊皮纸（暖棕）</option>
+            <option value="crimson">经典绯红（AO3）</option>
+            <option value="sage">鼠尾草（护眼绿）</option>
+            <option value="lavender">薰衣草（柔紫）</option>
+            <option value="night">暗夜李子（Night Plum）</option>
+            <option value="dusk">暮夜星辰（深蓝紫）</option>
+            <option value="midnight">暗夜森林（深墨绿）</option>
+          </select>
+        </label>
+        <label><span class="field-label">阅读页默认字体</span>
+          <select id="settings-font-mirror">
+            <option value="sans">现代黑体</option>
+            <option value="wenkai">霞鹜文楷（屏显）</option>
+            <option value="misans">MiSans（小米兰亭）</option>
+            <option value="serif">优雅衬线</option>
+            <option value="kaiti">系统楷体</option>
+            <option value="system">系统默认</option>
+          </select>
+        </label>
+        <label><span class="field-label">界面动效偏好</span>
+          <select id="settings-motion-pref">
+            <option value="full">柔和微交互动效（默认）</option>
+            <option value="reduced">减弱动效（Reduced Motion）</option>
+          </select>
+        </label>
       </div>
-    </form>
-  </section>
-  <section class="account-card is-full">
-    <div class="account-card-head">
-      <h2>前端界面与阅读偏好</h2>
-    </div>
-    <div class="settings-fields is-three">
-      <label><span class="field-label">站点配色主题</span>
-        <select id="settings-theme-mirror">
-          <option value="system">跟随系统</option>
-          <option value="day">纸面典藏（Archive Vault）</option>
-          <option value="sepia">羊皮纸（暖棕）</option>
-          <option value="crimson">经典绯红（AO3）</option>
-          <option value="sage">鼠尾草（护眼绿）</option>
-          <option value="lavender">薰衣草（柔紫）</option>
-          <option value="night">暗夜李子（Night Plum）</option>
-          <option value="dusk">暮夜星辰（深蓝紫）</option>
-          <option value="midnight">暗夜森林（深墨绿）</option>
-        </select>
-      </label>
-      <label><span class="field-label">页面动效偏好</span>
-        <select id="settings-motion-pref">
-          <option value="full">柔和微交互动效（默认）</option>
-          <option value="reduced">减弱动效（Reduced Motion）</option>
-        </select>
-      </label>
-      <label><span class="field-label">阅读页默认字体</span>
-        <select id="settings-font-mirror">
-          <option value="sans">现代黑体</option>
-          <option value="wenkai">霞鹜文楷（屏显）</option>
-          <option value="misans">MiSans（小米兰亭）</option>
-          <option value="serif">优雅衬线</option>
-          <option value="kaiti">系统楷体</option>
-          <option value="system">系统默认</option>
-        </select>
-      </label>
-    </div>
-  </section>
+    </section>
+  </div>
+
+  <div class="settings-panel" data-settings-panel="security" role="tabpanel"{' hidden' if tab != 'security' else ''}>
+    <section class="account-card">
+      <div class="account-card-head">
+        <div>
+          <h2>站点访问密码</h2>
+          <p class="muted">用于保护整个归档站点的阅读与管理界面；修改后其余设备需重新登录。</p>
+        </div>
+      </div>
+      <form class="auth-form" method="post" action="/account">{proof_field}
+        <input type="hidden" name="action" value="password">
+        <div class="settings-fields">
+          <label><span class="field-label">当前访问密码</span>
+            <div class="input-adorn">
+              <input type="password" name="current_password" required autocomplete="current-password" placeholder="输入当前密码">
+              {_eye_toggle_btn(label="显示或隐藏当前密码")}
+            </div>
+          </label>
+          <label><span class="field-label">新访问密码</span>
+            <div class="input-adorn">
+              <input type="password" name="new_password" minlength="6" required autocomplete="new-password" placeholder="至少 6 位字符">
+              {_eye_toggle_btn(label="显示或隐藏新密码")}
+            </div>
+          </label>
+        </div>
+        <label><span class="field-label">确认新密码</span>
+          <div class="input-adorn">
+            <input type="password" name="confirm_password" minlength="6" required autocomplete="new-password" placeholder="再次输入新密码">
+            {_eye_toggle_btn(label="显示或隐藏确认新密码")}
+          </div>
+        </label>
+        <div class="auth-actions">
+          <button class="button primary" type="submit">更新站点密码</button>
+        </div>
+      </form>
+    </section>
+  </div>
 </div>""", active_nav="account", logout_proof=proof_val)
 
 
@@ -3557,11 +3604,15 @@ def serve(
             if path in {"/account", "/settings"}:
                 reader, headers = self.reader_context()
                 creds = archive.ao3_credentials_status()
+                req_tab = query.get("tab", "").strip()
+                if not req_tab and path == "/account" and not query.get("saved"):
+                    req_tab = "ai"
                 self.respond(
                     200,
                     account_html(
                         archive, reader, creds_status=creds,
                         notice=query.get("saved", ""), cred_job=_cred_job_snapshot(),
+                        active_tab=req_tab,
                     ),
                     headers=headers,
                     policy=DASHBOARD_POLICY,
@@ -4102,13 +4153,18 @@ def serve(
                     raw_profiles = payload.get("profiles")
                     if not isinstance(raw_profiles, list):
                         raise ValueError("profiles 字段格式无效")
+                    prior = archive.translation_settings()
+                    prior_map = {sp.id: sp for sp in prior.profiles}
                     raw_keys: dict[str, str] = {}
                     clear_keys: set[str] = set()
                     cleaned_profiles: list[dict[str, Any]] = []
                     for item in raw_profiles:
                         if not isinstance(item, dict):
                             continue
-                        prof_obj = TranslationProviderProfile.from_dict(item)
+                        pid = re.sub(r"[^a-zA-Z0-9_-]", "", str(item.get("id") or "").strip())[:32]
+                        base_item = asdict(prior_map[pid]) if pid in prior_map else {}
+                        merged_item = {**base_item, **item}
+                        prof_obj = TranslationProviderProfile.from_dict(merged_item)
                         if prof_obj.extra_headers:
                             ao3_translate._parse_json_obj(prof_obj.extra_headers, "Extra Headers")
                         if prof_obj.extra_body:
@@ -4120,13 +4176,13 @@ def serve(
                             clear_keys.add(prof_obj.id)
                         cleaned_profiles.append(asdict(prof_obj))
                     settings_obj = TranslationSettings.from_dict({
-                        "enabled": bool(payload.get("enabled", False)),
-                        "mode": str(payload.get("mode") or "on_demand"),
-                        "target_lang": str(payload.get("target_lang") or "简体中文"),
-                        "skip_same_language": bool(payload.get("skip_same_language", True)),
-                        "translate_metadata": bool(payload.get("translate_metadata", True)),
-                        "translate_history_only": bool(payload.get("translate_history_only", False)),
-                        "max_work_words": payload.get("max_work_words", 0),
+                        "enabled": bool(payload.get("enabled", prior.enabled)),
+                        "mode": str(payload.get("mode") or prior.mode),
+                        "target_lang": str(payload.get("target_lang") or prior.target_lang),
+                        "skip_same_language": bool(payload["skip_same_language"]) if "skip_same_language" in payload else prior.skip_same_language,
+                        "translate_metadata": bool(payload["translate_metadata"]) if "translate_metadata" in payload else prior.translate_metadata,
+                        "translate_history_only": bool(payload["translate_history_only"]) if "translate_history_only" in payload else prior.translate_history_only,
+                        "max_work_words": payload["max_work_words"] if "max_work_words" in payload else prior.max_work_words,
                         "active_profile_id": str(payload.get("active_profile_id") or ""),
                         "profiles": cleaned_profiles,
                     })
