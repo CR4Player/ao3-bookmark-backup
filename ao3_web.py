@@ -26,16 +26,18 @@ from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from ao3_content import Fragment, reading_html
+from ao3_content import Fragment, fragment_blocks, reading_blocks_html, reading_html
 from ao3_diff import Difference, Export, chapter_heading, field_differences
 from ao3_http import verify_login_and_save_cookies
 from ao3_store import (
     ANCHOR_MODES, AO3_AUTH_MODES, BACKUP_ACTIONS, BACKUP_LOG, HISTORY_MODES,
-    INTERVAL_UNITS, SCHEDULE_MODES, UNIT_SECONDS, WEEKDAY_LABELS, WORK_SOURCES,
-    Archive, BackupSettings, DOWNLOAD_FORMATS, Version, compute_next_runs,
-    missing_attachments, parse_duration, parse_hhmm, resolve_schedule,
-    schedule_label, work_sources,
+    INTERVAL_UNITS, SCHEDULE_MODES, TRANSLATION_MODES, TRANSLATION_PROTOCOLS,
+    UNIT_SECONDS, WEEKDAY_LABELS, WORK_SOURCES, Archive, BackupSettings,
+    DOWNLOAD_FORMATS, TranslationProviderProfile, TranslationSettings, Version,
+    compute_next_runs, missing_attachments, parse_duration, parse_hhmm,
+    resolve_schedule, schedule_label, work_sources,
 )
+import ao3_translate
 
 
 LOG = logging.getLogger("ao3.web")
@@ -73,8 +75,8 @@ MIMES = {
     "mobi": "application/x-mobipocket-ebook", "azw3": "application/vnd.amazon.ebook",
 }
 PAGE_POLICY = "default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
-READER_POLICY = PAGE_POLICY
-DASHBOARD_POLICY = READER_POLICY + "; connect-src 'self'"
+DASHBOARD_POLICY = PAGE_POLICY + "; connect-src 'self'"
+READER_POLICY = DASHBOARD_POLICY
 FILE_POLICY = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'; base-uri 'none'"
 RUN_LABELS = {"startup": "启动抓取", "schedule": "定时抓取"}
 RUN_RESULTS = {"success": "完成", "partial": "部分失败", "failed": "失败", "interrupted": "已中断"}
@@ -115,12 +117,61 @@ def date_label(value: int | str | None) -> str:
         return "未知"
 
 
+AO3_MULTI_FILTER_KEYS = (
+    "inc_rating", "exc_rating",
+    "inc_warning", "exc_warning",
+    "inc_category", "exc_category",
+    "inc_fandom", "exc_fandom",
+    "inc_relationship", "exc_relationship",
+    "inc_character", "exc_character",
+    "inc_freeform", "exc_freeform",
+    "inc_language", "exc_language",
+)
+AO3_SCALAR_FILTER_KEYS = (
+    "inc_tags", "exc_tags", "complete", "words_from", "words_to", "date_from", "date_to", "translated", "scope",
+)
+
+
+def parse_ao3_filters(multi_query: dict[str, list[str]] | None) -> dict[str, Any]:
+    mq = multi_query or {}
+    parsed: dict[str, Any] = {}
+    for key in AO3_MULTI_FILTER_KEYS:
+        vals = [v.strip() for v in mq.get(key, ()) if v.strip()]
+        if vals:
+            parsed[key] = list(dict.fromkeys(vals))
+    for key in AO3_SCALAR_FILTER_KEYS:
+        val = (mq.get(key) or [""])[0].strip()
+        if key == "complete" and val not in ("complete", "wip"):
+            continue
+        if key == "scope" and val not in ("meta", "body"):
+            continue
+        if val:
+            parsed[key] = val
+    return parsed
+
+
+def _encode_query(query: dict[str, Any] | None) -> str:
+    if not query:
+        return ""
+    pairs: list[tuple[str, str]] = []
+    for key, val in query.items():
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                if item:
+                    pairs.append((key, str(item)))
+        elif val is not None and (val != "" or key in {"view", "q", "sort"}):
+            pairs.append((key, str(val)))
+    return urlencode(pairs)
+
+
 def overview_query(
     view: str, q: str = "", sort: str = "event", *, author: str = "", tag: str = "",
     wip: bool | str = False, noted: bool | str = False, source: str = "",
     later: bool | str = False, page: int | str = 1,
-) -> dict[str, str]:
-    query = {"view": view, "q": q, "sort": sort}
+    ao3_filters: dict[str, Any] | None = None,
+    **extra_filters: Any,
+) -> dict[str, Any]:
+    query: dict[str, Any] = {"view": view, "q": q, "sort": sort}
     if author:
         query["author"] = author
     if tag:
@@ -133,6 +184,11 @@ def overview_query(
         query["source"] = source
     if later is True or later == "1":
         query["later"] = "1"
+    merged_af = {**(ao3_filters or {}), **extra_filters}
+    for key in (*AO3_MULTI_FILTER_KEYS, *AO3_SCALAR_FILTER_KEYS):
+        val = merged_af.get(key)
+        if val:
+            query[key] = list(val) if isinstance(val, (list, tuple)) else str(val)
     page_num = page if isinstance(page, int) else (int(page) if isinstance(page, str) and page.isdigit() else 1)
     if page_num > 1:
         query["page"] = str(page_num)
@@ -143,20 +199,52 @@ def home_url(
     view: str, q: str = "", sort: str = "event", *, author: str = "", tag: str = "",
     wip: bool | str = False, noted: bool | str = False, source: str = "",
     later: bool | str = False, page: int | str = 1,
+    ao3_filters: dict[str, Any] | None = None,
+    **extra_filters: Any,
 ) -> str:
-    return "/?" + urlencode(overview_query(
+    return "/?" + _encode_query(overview_query(
         view, q, sort, author=author, tag=tag, wip=wip, noted=noted,
-        source=source, later=later, page=page,
+        source=source, later=later, page=page, ao3_filters=ao3_filters,
+        **extra_filters,
     ))
 
 
-def with_query(path: str, query: dict[str, str] | None) -> str:
-    return path + ("?" + urlencode(query) if query else "")
+def with_query(path: str, query: dict[str, Any] | None) -> str:
+    encoded = _encode_query(query)
+    return path + ("?" + encoded if encoded else "")
 
 
-def hidden_fields(query: dict[str, str]) -> str:
-    return "".join(f'<input type="hidden" name="{key}" value="{escape(value)}">'
-                   for key, value in query.items())
+def hidden_fields(query: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key, value in query.items():
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                parts.append(f'<input type="hidden" name="{escape(key)}" value="{escape(str(item))}">')
+        else:
+            parts.append(f'<input type="hidden" name="{escape(key)}" value="{escape(str(value))}">')
+    return "".join(parts)
+
+
+_ICONS: dict[str, str] = {
+    "brand": '<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="M8 7h6"/><path d="M8 11h8"/>',
+    "library": '<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="M12 6v7l-2.5-1.5L7 13V6"/>',
+    "schedule": '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>',
+    "logs": '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
+    "settings": '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>',
+    "search": '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+    "filter": '<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>',
+    "lock": '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+    "translate": '<path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/>',
+    "close": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+}
+
+
+def _svg(name: str, cls: str = "ui-icon") -> str:
+    body = _ICONS.get(name, "")
+    return (
+        f'<svg class="{cls}" viewBox="0 0 24 24" width="18" height="18" fill="none" '
+        f'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{body}</svg>'
+    )
 
 
 def _rating_badge(tags: dict[str, tuple[str, ...]], record: dict | None = None) -> str:
@@ -184,38 +272,52 @@ def _rating_badge(tags: dict[str, tuple[str, ...]], record: dict | None = None) 
 def page(
     title: str, contents: str, *, detail: bool = False, dashboard: bool = False,
     reading: bool = False, auth_mode: str = "app", active_nav: str = "",
-    logout_proof: str = "",
+    logout_proof: str = "", topbar_search: str = "", filter_toggle_html: str = "",
 ) -> str:
     brand = home_url("all") if detail else "/"
     scripts = ['<script src="/reader.js"></script>']
     if dashboard:
         scripts.append('<script src="/backup.js" defer></script>')
     script_tags = "".join(scripts)
-    body_class = ' class="reader-page"' if reading else ""
+    body_cls_list = []
+    if reading:
+        body_cls_list.append("reader-page")
+    if auth_mode == "app":
+        body_cls_list.append("app-shell-body")
+    body_class = f' class="{" ".join(body_cls_list)}"' if body_cls_list else ""
     theme_picker = """<label class="reader-theme" title="切换配色方案"><i class="swatch-dot" aria-hidden="true"></i><span class="sr-only">配色</span>
 <select id="reader-theme"><option value="system">跟随系统</option>
-<optgroup label="浅色方案"><option value="day">羊皮纸（日间）</option><option value="sepia">旧书页（暖棕）</option>
+<optgroup label="浅色方案"><option value="day">纸面典藏（Archive Vault）</option><option value="sepia">羊皮纸（暖棕）</option>
 <option value="crimson">经典绯红（AO3）</option><option value="sage">鼠尾草（护眼绿）</option>
 <option value="lavender">薰衣草（柔紫）</option></optgroup>
-<optgroup label="深色方案"><option value="night">深林夜读（夜间）</option><option value="dusk">暮夜星辰（深蓝紫）</option>
+<optgroup label="深色方案"><option value="night">暗夜李子（Night Plum）</option><option value="dusk">暮夜星辰（深蓝紫）</option>
 <option value="midnight">暗夜森林（深墨绿）</option></optgroup></select></label>"""
     nav_items = (
-        ("overview", "/", "总览"),
-        ("schedule", "/schedule", "计划"),
-        ("logs", "/logs", "日志"),
-        ("account", "/account", "账号安全"),
+        ("overview", "/", "书库首页", "书库", "library"),
+        ("schedule", "/schedule", "备份计划", "计划", "schedule"),
+        ("logs", "/logs", "运行日志", "日志", "logs"),
+        ("account", "/account", "系统设置", "设置", "settings"),
     )
-    nav_links = ""
+    rail_html = ""
+    mobile_tabs_html = ""
     logout_btn = ""
     density_switch = ""
     confirm_modal = ""
+    brand_href = escape(brand if auth_mode == "app" else "#")
+
     if auth_mode == "app":
-        links = "".join(
-            f'<a class="top-link" href="{href}"'
-            f'{" aria-current=\"page\"" if active_nav == key else ""}>{label}</a>'
-            for key, href, label in nav_items
+        rail_links = "".join(
+            f'<a class="rail-link" href="{href}"'
+            f'{" aria-current=\"page\"" if active_nav == key else ""}>'
+            f'{_svg(icon_name)}<span>{label}</span></a>'
+            for key, href, label, _, icon_name in nav_items
         )
-        nav_links = f'<nav class="top-nav" aria-label="主导航">{links}</nav>'
+        bottom_links = "".join(
+            f'<a class="mobile-tab-link" href="{href}"'
+            f'{" aria-current=\"page\"" if active_nav == key else ""}>'
+            f'{_svg(icon_name)}<span>{short_lbl}</span></a>'
+            for key, href, _, short_lbl, icon_name in nav_items
+        )
         if active_nav == "overview":
             density_switch = (
                 '<div class="density-switch" role="group" aria-label="列表密度">'
@@ -226,11 +328,12 @@ def page(
             logout_btn = (
                 f'<form id="site-logout-form" class="top-nav-logout" method="post" action="/logout">'
                 f'{hidden_fields({"proof": logout_proof})}'
-                '<button class="top-link is-logout" type="submit" title="退出当前站点"'
+                '<button class="top-link is-logout" type="submit" title="锁定并退出当前站点"'
                 ' data-confirm-trigger="site"'
-                ' data-confirm-title="确认退出当前站点？"'
+                ' data-confirm-title="确认锁定当前站点？"'
                 ' data-confirm-body="退出后将锁定浏览界面，需重新输入站点访问密码才能进入。"'
-                ' data-confirm-ok="确认退出站点">退出</button></form>'
+                ' data-confirm-ok="确认锁定站点">'
+                f'{_svg("lock")}<span>锁定</span></button></form>'
             )
             confirm_modal = """<div id="confirm-popover" class="confirm-popover" role="dialog" aria-labelledby="confirm-title" hidden>
   <p id="confirm-title" class="confirm-title"></p>
@@ -240,23 +343,57 @@ def page(
     <button class="button small danger" type="button" data-confirm-accept>确认</button>
   </div>
 </div>"""
-    brand_href = escape(brand if auth_mode == "app" else "#")
+        rail_html = f"""<aside class="app-rail" aria-label="主导航侧栏">
+  <div class="rail-top">
+    <a class="rail-brand" href="{brand_href}">
+      <span class="rail-brand-mark">{_svg("brand")}</span>
+      <span class="rail-brand-text"><strong>Archive Vault</strong><small>AO3 个人典藏馆</small></span>
+    </a>
+    <nav class="top-nav" aria-label="主导航">{rail_links}</nav>
+  </div>
+  <div class="rail-foot">
+    <span class="rail-foot-label">离线归档保护已启用</span>
+    <span class="rail-foot-hint">本地 SQLite · 严格离线</span>
+  </div>
+</aside>"""
+        mobile_tabs_html = f'<nav class="mobile-tab-bar" aria-label="移动端导航">{bottom_links}</nav>'
+
     icon_links = (
         '<link rel="icon" href="/favicon.svg" type="image/svg+xml">'
         '<link rel="icon" href="/favicon.ico" sizes="any">'
         '<link rel="apple-touch-icon" href="/apple-touch-icon.png">'
     )
-    font_link = '<link rel="stylesheet" href="/fonts/wenkai/style.css">' if reading else ""
-    main_cls = "wrap reader-main" if reading else "wrap"
+    font_links = ['<link rel="stylesheet" href="/fonts/editorial/style.css">']
+    if reading:
+        font_links.append('<link rel="stylesheet" href="/fonts/wenkai/style.css">')
+        font_links.append('<link rel="stylesheet" href="/fonts/misans/style.css">')
+    main_cls = "wrap reader-main" if reading else ("wrap" if auth_mode == "app" else "wrap auth-main")
+    mobile_brand = (
+        f'<a class="brand mobile-brand" href="{brand_href}">'
+        f'<span class="rail-brand-mark is-sm">{_svg("brand")}</span>'
+        f'<span><strong>Archive Vault</strong></span></a>'
+    )
+    top_bar = (
+        f'<header class="top"><div class="wrap top-row">'
+        f'<div class="brand-group">{mobile_brand}{topbar_search}</div>'
+        f'<div class="top-actions">{filter_toggle_html}{density_switch}{theme_picker}{logout_btn}</div>'
+        f'</div></header>'
+    )
+    if auth_mode == "app":
+        shell_body = (
+            f'<div class="app-shell">{rail_html}'
+            f'<div class="app-workspace">{top_bar}'
+            f'<main class="{main_cls}" id="main">{contents}</main>'
+            f'</div></div>{mobile_tabs_html}'
+        )
+    else:
+        shell_body = f'{top_bar}<main class="{main_cls}" id="main">{contents}</main>'
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{escape(title)} · AO3 书签备份</title>{icon_links}{script_tags}{font_link}<link rel="stylesheet" href="/archive.css"></head>
+<title>{escape(title)} · Archive Vault · AO3 书签备份</title>{icon_links}{script_tags}{"".join(font_links)}<link rel="stylesheet" href="/archive.css"></head>
 <body{body_class}><a class="skip" href="#main">跳到内容</a>
-<header class="top"><div class="wrap top-row">
-<div class="brand-group"><a class="brand" href="{brand_href}"><span>AO3</span> 书签备份</a>{nav_links}</div>
-<div class="top-actions">{density_switch}{theme_picker}{logout_btn}</div></div></header>
-<main class="{main_cls}" id="main">{contents}</main>{confirm_modal}</body></html>"""
+{shell_body}{confirm_modal}</body></html>"""
 
 
 def work_title(wid: str, record: dict, saved_title: str = "") -> str:
@@ -994,6 +1131,12 @@ def schedule_html(
 ) -> str:
     scheduler, settings, active_jobs, last = archive.backup_dashboard()
     status = backup_status(scheduler, active_jobs, last, settings)
+    all_rows = archive.overview(reader)
+    total_works = len(all_rows)
+    bm_count = sum("bookmark" in work_sources(r["record"]) for r in all_rows)
+    hist_count = sum("history" in work_sources(r["record"]) for r in all_rows)
+    sched_text = schedule_label(settings)
+    last_text = RUN_RESULTS.get(last["status"], "暂无") if last else "暂无记录"
     feedback = ""
     if error:
         feedback = f'<p class="warning notice" role="alert">{escape(error)}</p>'
@@ -1002,17 +1145,22 @@ def schedule_html(
     form_html = _schedule_form_html(
         archive, reader, settings, post_action="/schedule", form_values=form_values, scheduler=scheduler,
     )
+    metrics = f"""<section class="metrics-grid" aria-label="归档概览统计">
+  <article class="metric-card"><span class="metric-label">本地归档总数</span><strong class="metric-value">{total_works}</strong><span class="metric-sub">书签 {bm_count} · 历史 {hist_count}</span></article>
+  <article class="metric-card"><span class="metric-label">定时调度策略</span><strong class="metric-value is-sm">{escape(sched_text)}</strong><span class="metric-sub">{escape(status['upcoming'])}</span></article>
+  <article class="metric-card"><span class="metric-label">最近运行结果</span><strong class="metric-value is-sm">{escape(last_text)}</strong><span class="metric-sub">{escape(status['previous'])}</span></article>
+</section>"""
     return page("抓取计划与设置", f"""
 <div class="page-heading">
   <div class="backup-title-wrap">
-    <h1>抓取计划与设置</h1>
+    <h1>备份与抓取计划</h1>
     <span class="backup-status-inline" id="backup-status" data-status="{escape(status['tone'])}">
       <i class="status-dot" aria-hidden="true"></i>
       <span id="backup-state">{escape(status['state'])}</span>
     </span>
   </div>
 </div>
-{feedback}
+{feedback}{metrics}
 <section class="backup-panel" aria-label="计划与状态摘要">
   <div class="backup-meta" role="status">
     <p class="muted" id="backup-previous">{escape(status['previous'])}</p>
@@ -1051,8 +1199,16 @@ def logs_html(archive: Archive, reader: dict, *, notice: str = "") -> str:
   </div>
   <div class="backup-log-card is-page">
     <div class="backup-log-head">
-      <span>最近 200 行输出</span>
-      <span class="muted">自动轮询更新</span>
+      <div class="log-head-title">
+        <span>最近 200 行输出</span>
+        <span class="muted">每 4 秒自动轮询</span>
+      </div>
+      <div class="log-level-filters" role="group" aria-label="日志级别筛选">
+        <button type="button" class="log-level-btn is-active" data-log-level="ALL">ALL</button>
+        <button type="button" class="log-level-btn" data-log-level="INFO">INFO</button>
+        <button type="button" class="log-level-btn" data-log-level="WARNING">WARN</button>
+        <button type="button" class="log-level-btn" data-log-level="ERROR">ERROR</button>
+      </div>
     </div>
     <pre id="backup-log" class="backup-log" tabindex="0">{escape(recent_backup_log(archive, limit=200))}</pre>
   </div>
@@ -1111,17 +1267,367 @@ def _matches_source(sources: list[str], source_filter: str) -> bool:
     return source_filter in sources
 
 
+_AO3_FILTER_GROUP_SPEC = (
+    ("rating", "分级", "分级 (Ratings)", 10, True),
+    ("fandom", "原作", "原作圈子 (Fandoms)", 12, True),
+    ("relationship", "关系标签", "CP 关系 (Relationships)", 12, False),
+    ("character", "角色标签", "角色 (Characters)", 12, False),
+    ("warning", "警告", "警告 (Warnings)", 10, False),
+    ("category", "分类", "分类 (Categories)", 10, False),
+    ("freeform", "附加标签", "附加标签 (Additional Tags)", 15, False),
+)
+
+
+def _row_language(record: dict, fields: dict) -> str:
+    vals = fields.get("语言") or ()
+    if vals:
+        return str(vals[0]).strip()
+    return str(record.get("language") or "").strip()
+
+
+def _row_date_iso(record: dict) -> str:
+    stamp = record.get("updated_at")
+    if not isinstance(stamp, int) or stamp <= 0:
+        return ""
+    try:
+        return datetime.fromtimestamp(stamp, timezone.utc).astimezone(DISPLAY_TZ).strftime("%Y-%m-%d")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+_AO3_OR_INCLUDE_GROUPS = {"rating"}
+
+
+def _split_tag_list(raw: str) -> list[str]:
+    return [part.strip() for part in re.split(r"[,，\n]+", raw or "") if part.strip()]
+
+
+def _highlight_snippet(snippet: str, words: list[str]) -> str:
+    if not snippet:
+        return ""
+    clean_words = sorted({w for w in words if w}, key=len, reverse=True)
+    if not clean_words:
+        return escape(snippet)
+    pattern = re.compile("|".join(re.escape(w) for w in clean_words), re.IGNORECASE)
+    out: list[str] = []
+    last = 0
+    for m in pattern.finditer(snippet):
+        if m.start() > last:
+            out.append(escape(snippet[last:m.start()]))
+        out.append(f"<mark>{escape(m.group(0))}</mark>")
+        last = m.end()
+    if last < len(snippet):
+        out.append(escape(snippet[last:]))
+    return "".join(out)
+
+
+def _ao3_tag_picker_html(field_name: str, raw_value: str, placeholder: str) -> str:
+    tags = _split_tag_list(raw_value)
+    chips = "".join(
+        f'<span class="ao3-tag-chip" data-tag-value="{escape(t)}">'
+        f'<span>{escape(t)}</span>'
+        f'<button type="button" class="ao3-tag-chip-rm" data-tag-remove aria-label="移除标签 {escape(t)}">×</button>'
+        f'</span>'
+        for t in tags
+    )
+    list_id = f"ao3-suggest-{field_name}"
+    return (
+        f'<div class="ao3-tag-picker" data-tag-picker="{escape(field_name)}">'
+        f'<div class="ao3-tag-chips" data-tag-chips>{chips}</div>'
+        f'<div class="ao3-tag-input-wrap">'
+        f'<input type="text" class="ao3-tag-input" autocomplete="off" role="combobox" '
+        f'aria-autocomplete="list" aria-expanded="false" aria-controls="{list_id}" '
+        f'placeholder="{escape(placeholder)}">'
+        f'<ul class="ao3-tag-dropdown" id="{list_id}" role="listbox" hidden></ul>'
+        f'</div>'
+        f'<input type="hidden" name="{escape(field_name)}" value="{escape(", ".join(tags))}" data-tag-hidden>'
+        f'</div>'
+    )
+
+
+def _matches_ao3_filters(row: dict, af: dict[str, Any]) -> bool:
+    if not af:
+        return True
+    record, tags = row["record"], row["tags"]
+    complete_mode = af.get("complete", "")
+    if complete_mode == "complete" and row["is_wip"]:
+        return False
+    if complete_mode == "wip" and not row["is_wip"]:
+        return False
+    if af.get("translated") == "1" and not row.get("has_translation"):
+        return False
+
+    words = record.get("words") if isinstance(record.get("words"), int) else 0
+    w_from = af.get("words_from", "")
+    w_to = af.get("words_to", "")
+    if w_from.isdigit() and words < int(w_from):
+        return False
+    if w_to.isdigit() and words > int(w_to):
+        return False
+
+    d_from = af.get("date_from", "")
+    d_to = af.get("date_to", "")
+    if d_from or d_to:
+        row_d = row.get("date_iso", "")
+        if not row_d:
+            return False
+        if d_from and row_d < d_from:
+            return False
+        if d_to and row_d > d_to:
+            return False
+
+    for gkey, label, _, _, _ in _AO3_FILTER_GROUP_SPEC:
+        row_vals = {v.casefold() for v in tags.get(label, ())}
+        inc_vals = af.get(f"inc_{gkey}")
+        if inc_vals:
+            if gkey in _AO3_OR_INCLUDE_GROUPS:
+                if not any(v.casefold() in row_vals for v in inc_vals):
+                    return False
+            else:
+                if not all(v.casefold() in row_vals for v in inc_vals):
+                    return False
+        exc_vals = af.get(f"exc_{gkey}")
+        if exc_vals and any(v.casefold() in row_vals for v in exc_vals):
+            return False
+
+    lang_cf = row.get("language", "").casefold()
+    inc_langs = af.get("inc_language")
+    if inc_langs and (not lang_cf or not any(v.casefold() == lang_cf for v in inc_langs)):
+        return False
+    exc_langs = af.get("exc_language")
+    if exc_langs and lang_cf and any(v.casefold() == lang_cf for v in exc_langs):
+        return False
+
+    all_tags_cf = {t.casefold() for t in row["all_tags"]} | {t.casefold() for t in row["bm_tags"]}
+    inc_extra = _split_tag_list(af.get("inc_tags", ""))
+    if inc_extra and not all(t.casefold() in all_tags_cf for t in inc_extra):
+        return False
+    exc_extra = _split_tag_list(af.get("exc_tags", ""))
+    if exc_extra and any(t.casefold() in all_tags_cf for t in exc_extra):
+        return False
+    return True
+
+
+def _compute_ao3_facets(rows: list[dict]) -> tuple[dict[str, list[tuple[str, int]]], list[str]]:
+    counters: dict[str, dict[str, int]] = {gkey: {} for gkey, *_ in _AO3_FILTER_GROUP_SPEC}
+    counters["language"] = {}
+    all_tag_counts: dict[str, int] = {}
+
+    for row in rows:
+        for gkey, label, *_ in _AO3_FILTER_GROUP_SPEC:
+            cmap = counters[gkey]
+            for val in row["tags"].get(label, ()):
+                cmap[val] = cmap.get(val, 0) + 1
+                all_tag_counts[val] = all_tag_counts.get(val, 0) + 1
+        lang = row.get("language", "")
+        if lang:
+            counters["language"][lang] = counters["language"].get(lang, 0) + 1
+
+    facets: dict[str, list[tuple[str, int]]] = {}
+    for gkey, cmap in counters.items():
+        facets[gkey] = sorted(cmap.items(), key=lambda kv: (-kv[1], kv[0].casefold()))
+    top_tags = [k for k, _ in sorted(all_tag_counts.items(), key=lambda kv: (-kv[1], kv[0].casefold()))[:300]]
+    return facets, top_tags
+
+
+def _count_active_ao3_filters(af: dict[str, Any]) -> int:
+    cnt = 0
+    for key in AO3_MULTI_FILTER_KEYS:
+        cnt += len(af.get(key) or ())
+    for key in ("complete", "words_from", "words_to", "date_from", "date_to", "translated"):
+        if af.get(key):
+            cnt += 1
+    cnt += len(_split_tag_list(af.get("inc_tags", "")))
+    cnt += len(_split_tag_list(af.get("exc_tags", "")))
+    return cnt
+
+
+def _ao3_filter_sidebar_html(
+    context: dict[str, Any],
+    af: dict[str, Any],
+    facets: dict[str, list[tuple[str, int]]],
+    all_tags: list[str],
+    *,
+    view: str,
+    q: str,
+    sort: str,
+    wip: bool,
+    noted: bool,
+    source_filter: str,
+    later: bool,
+) -> str:
+    def render_checkbox_group(
+        field_name: str,
+        items: list[tuple[str, int]],
+        selected: list[str],
+        limit: int,
+    ) -> str:
+        sel_cf = {s.casefold() for s in selected}
+        counts_map = dict(items)
+        ordered: list[tuple[str, int]] = []
+        seen_cf: set[str] = set()
+        for val in selected:
+            if val.casefold() not in seen_cf:
+                ordered.append((val, counts_map.get(val, 0)))
+                seen_cf.add(val.casefold())
+        for val, cnt in items:
+            if val.casefold() not in seen_cf and len(ordered) < limit:
+                ordered.append((val, cnt))
+                seen_cf.add(val.casefold())
+        if not ordered:
+            return '<p class="ao3-facet-empty">暂无可筛选项</p>'
+        checks = "".join(
+            f'<label class="ao3-check"><input type="checkbox" name="{field_name}" value="{escape(val)}"'
+            f'{" checked" if val.casefold() in sel_cf else ""}>'
+            f'<span class="ao3-check-label">{escape(val)}</span>'
+            f'<span class="ao3-check-count">{cnt}</span></label>'
+            for val, cnt in ordered
+        )
+        return f'<div class="ao3-check-list">{checks}</div>'
+
+    inc_groups: list[str] = []
+    exc_groups: list[str] = []
+    for gkey, _, title_cn, limit, default_open in _AO3_FILTER_GROUP_SPEC:
+        items = facets.get(gkey, [])
+        inc_sel = list(af.get(f"inc_{gkey}") or ())
+        exc_sel = list(af.get(f"exc_{gkey}") or ())
+        if items or inc_sel:
+            is_open = " open" if (default_open or inc_sel) else ""
+            inc_groups.append(
+                f'<details class="ao3-acc"{is_open}><summary><span>{title_cn}</span></summary>'
+                f'{render_checkbox_group(f"inc_{gkey}", items, inc_sel, limit)}</details>'
+            )
+        if items or exc_sel:
+            is_exc_open = " open" if exc_sel else ""
+            exc_groups.append(
+                f'<details class="ao3-acc"{is_exc_open}><summary><span>排除 {title_cn}</span></summary>'
+                f'{render_checkbox_group(f"exc_{gkey}", items, exc_sel, limit)}</details>'
+            )
+
+    lang_items = facets.get("language", [])
+    inc_lang_sel = list(af.get("inc_language") or ())
+    exc_lang_sel = list(af.get("exc_language") or ())
+    if lang_items or inc_lang_sel:
+        inc_groups.append(
+            f'<details class="ao3-acc"{" open" if inc_lang_sel else ""}><summary><span>语言 (Language)</span></summary>'
+            f'{render_checkbox_group("inc_language", lang_items, inc_lang_sel, 12)}</details>'
+        )
+    if lang_items or exc_lang_sel:
+        exc_groups.append(
+            f'<details class="ao3-acc"{" open" if exc_lang_sel else ""}><summary><span>排除语言</span></summary>'
+            f'{render_checkbox_group("exc_language", lang_items, exc_lang_sel, 12)}</details>'
+        )
+
+    inc_tags_val = str(af.get("inc_tags") or "")
+    exc_tags_val = str(af.get("exc_tags") or "")
+    inc_groups.append(
+        f'<details class="ao3-acc"{" open" if inc_tags_val else ""}><summary><span>其他包含标签</span></summary>'
+        f'<div class="ao3-field-pad">'
+        f'{_ao3_tag_picker_html("inc_tags", inc_tags_val, "输入标签名渐进匹配，点击或回车添加…")}'
+        f'</div></details>'
+    )
+    exc_groups.append(
+        f'<details class="ao3-acc"{" open" if exc_tags_val else ""}><summary><span>其他排除标签</span></summary>'
+        f'<div class="ao3-field-pad">'
+        f'{_ao3_tag_picker_html("exc_tags", exc_tags_val, "输入要排除的标签，点击或回车添加…")}'
+        f'</div></details>'
+    )
+
+    has_any_exc = any(af.get(f"exc_{k}") for k in ("rating", "warning", "category", "fandom", "relationship", "character", "freeform", "language")) or bool(exc_tags_val)
+    complete_val = af.get("complete") or ("wip" if wip else "all")
+    translated_checked = " checked" if af.get("translated") == "1" else ""
+    words_from = str(af.get("words_from") or "")
+    words_to = str(af.get("words_to") or "")
+    date_from = str(af.get("date_from") or "")
+    date_to = str(af.get("date_to") or "")
+    scope_val = af.get("scope") or "all"
+
+    sort_opts = "".join(
+        f'<option value="{key}"{" selected" if key == sort else ""}>{label}</option>'
+        for key, label in SORTS.items()
+    )
+    scope_opts = "".join(
+        f'<option value="{key}"{" selected" if key == scope_val else ""}>{label}</option>'
+        for key, label in (("all", "全部（元数据+正文）"), ("meta", "仅元数据"), ("body", "仅正文/译文"))
+    )
+    hidden = hidden_fields({
+        k: v for k, v in context.items()
+        if k in {"view", "author", "tag", "source", "later", "noted"} and v
+    })
+    reset_url = escape(home_url(view or "all", sort=sort))
+
+    return f"""<aside id="ao3-filter-sidebar" class="ao3-filter-sidebar" aria-label="AO3 风格筛选侧栏">
+  <div class="ao3-filter-head">
+    <div class="ao3-filter-title">{_svg("filter")}<h2>筛选与排序 (Filter)</h2></div>
+    <div class="ao3-filter-head-actions">
+      <a class="text-link" href="{reset_url}">重置</a>
+      <button type="button" class="icon-btn ao3-drawer-close" id="ao3-filter-close" aria-label="关闭筛选侧栏">{_svg("close")}</button>
+    </div>
+  </div>
+  <form id="ao3-filter-form" class="ao3-filter-form" method="get" action="/">{hidden}
+    <div class="ao3-submit-row">
+      <button class="button primary full-w" type="submit">应用筛选与排序</button>
+    </div>
+    <div class="ao3-sort-box">
+      <label for="ao3-sort-select">排序方式 (Sort by)</label>
+      <select id="ao3-sort-select" name="sort">{sort_opts}</select>
+    </div>
+    <div class="ao3-group-label is-include">包含条件 (Include) <span class="ao3-logic-hint">标签多选=同时包含</span></div>
+    {"".join(inc_groups)}
+    <details class="ao3-exclude-shell"{" open" if has_any_exc else ""}>
+      <summary class="ao3-group-label is-exclude"><span>排除条件 (Exclude)</span></summary>
+      <div class="ao3-exclude-body">{"".join(exc_groups)}</div>
+    </details>
+    <details class="ao3-acc" open>
+      <summary><span>更多选项 (More Options)</span></summary>
+      <div class="ao3-more-opts">
+        <div class="ao3-radio-col" role="radiogroup" aria-label="完结状态">
+          <label class="ao3-radio"><input type="radio" name="complete" value="all"{" checked" if complete_val == "all" else ""}><span>全部状态</span></label>
+          <label class="ao3-radio"><input type="radio" name="complete" value="complete"{" checked" if complete_val == "complete" else ""}><span>仅看已完结 (Complete)</span></label>
+          <label class="ao3-radio"><input type="radio" name="complete" value="wip"{" checked" if complete_val == "wip" else ""}><span>仅看连载中 (WIP)</span></label>
+        </div>
+        <label class="ao3-check is-standalone"><input type="checkbox" name="translated" value="1"{translated_checked}><span>仅看已有 AI 译文</span></label>
+        <div class="ao3-range-grid">
+          <label><span>最少字数</span><input type="number" name="words_from" min="0" value="{escape(words_from)}" placeholder="0"></label>
+          <label><span>最多字数</span><input type="number" name="words_to" min="0" value="{escape(words_to)}" placeholder="不限"></label>
+        </div>
+        <div class="ao3-range-grid">
+          <label><span>更新起日</span><input type="date" name="date_from" value="{escape(date_from)}"></label>
+          <label><span>更新止日</span><input type="date" name="date_to" value="{escape(date_to)}"></label>
+        </div>
+        <label class="ao3-search-within"><span>结果内关键词</span>
+          <input type="search" id="ao3-filter-q" name="q" maxlength="200" value="{escape(q)}" placeholder="标题、作者、标签、简介、正文或译文…">
+        </label>
+        <label class="ao3-search-within"><span>搜索范围</span>
+          <select id="ao3-filter-scope" name="scope">{scope_opts}</select>
+        </label>
+      </div>
+    </details>
+    <div class="ao3-submit-row is-bottom">
+      <button class="button primary full-w" type="submit">应用筛选与排序</button>
+    </div>
+  </form>
+</aside>
+<div id="ao3-filter-backdrop" class="ao3-filter-backdrop" hidden></div>"""
+
+
 def overview_html(
     archive: Archive, reader: dict, view: str, q: str, sort: str, *, author: str = "", tag: str = "",
     wip: bool = False, noted: bool = False, source: str = "", later: bool = False, page_num: int = 1,
     notice: str = "", backup_error: str = "", backup_values: dict[str, object] | None = None,
+    ao3_filters: dict[str, Any] | None = None,
 ) -> str:
     scheduler, settings, active_jobs, last = archive.backup_dashboard()
     configured = scheduler.get("formats")
+    af = dict(ao3_filters or {})
+    if wip and not af.get("complete"):
+        af["complete"] = "wip"
     rows = []
+    search_scope = af.get("scope", "") or "all"
     words = q.casefold().split()
     author_key, tag_key = author.casefold(), tag.casefold()
     source_filter = source if source in SOURCE_FILTERS else ""
+    pre_rows: list[tuple[dict, str]] = []
     for row in archive.overview(reader):
         record, fields = row["record"], row["article_fields"]
         title = work_title(row["id"], record, " / ".join(names(fields.get("标题"))))
@@ -1145,21 +1651,25 @@ def overview_html(
             continue
         if noted and not is_noted:
             continue
+        meta_text = ""
         if words:
-            text = " ".join((
+            meta_text = " ".join((
                 row["id"], f"#{row['id']}", title, *authors, *all_tags,
                 *bm_tags, str(record.get("summary") or ""), bm_notes,
                 str(record.get("history_last_visited_date") or ""),
                 str(record.get("history_last_visited") or ""),
+                str(row.get("translated_text") or ""),
             )).casefold()
-            if not all(word in text for word in words):
+            if search_scope == "meta" and not all(word in meta_text for word in words):
                 continue
         is_metadata_only = bool(record.get("metadata_only")) and not row["readable_version"] and not record.get("error_count")
         row.update(
-            title=title, authors=authors, tags=tags, is_wip=is_wip, is_noted=is_noted,
+            title=title, authors=authors, tags=tags, all_tags=all_tags, is_wip=is_wip, is_noted=is_noted,
             bm_tags=bm_tags, bm_notes=bm_notes, sources=sources,
             in_bookmark=in_bookmark, in_history=in_history, is_later=is_later,
             is_metadata_only=is_metadata_only,
+            language=_row_language(record, fields),
+            date_iso=_row_date_iso(record),
         )
         row["unread"] = (row["last_event"] or 0) > row["read_through"]
         row["missing_attachments"] = (missing_attachments(record, configured, row["formats"]) if configured is not None else
@@ -1168,23 +1678,48 @@ def overview_html(
             record.get("error_count") or row["missing_attachments"] or row["parse_error"]
             or not row["readable_version"] or row["readable_version"] != row["latest_version"]
         )
-        rows.append(row)
+        pre_rows.append((row, meta_text))
+
+    if words and search_scope != "meta":
+        need_body: dict[str, list[str]] = {}
+        for row, meta_text in pre_rows:
+            if search_scope == "body":
+                need_body[row["id"]] = words
+            else:
+                missing_words = [w for w in words if w not in meta_text]
+                if missing_words:
+                    need_body[row["id"]] = missing_words
+        body_hits = archive.search_body(need_body) if need_body else {}
+        for row, _ in pre_rows:
+            wid = row["id"]
+            if wid not in need_body:
+                rows.append(row)
+            elif wid in body_hits:
+                row["body_match"] = body_hits[wid]
+                rows.append(row)
+    else:
+        rows = [row for row, _ in pre_rows]
+
+    facets, all_facet_tags = _compute_ao3_facets(rows)
+    af_for_sidebar = dict(af)
+    af_filtered_rows = [r for r in rows if _matches_ao3_filters(r, af_for_sidebar)]
+    has_ao3_filters = bool(_count_active_ao3_filters(af_for_sidebar))
 
     has_any_history = bool(settings.sync_history or any(r["in_history"] for r in rows))
     rows_for_counts = [
-        r for r in rows
+        r for r in af_filtered_rows
         if _matches_source(r["sources"], source_filter) and (not later or r["is_later"])
     ]
     counts = {"all": len(rows_for_counts), "since": sum(bool(r["after_visit"]) for r in rows_for_counts),
               "unread": sum(r["unread"] for r in rows_for_counts), "failed": sum(r["failed"] for r in rows_for_counts)}
     if not view:
-        if author or tag or q or wip or noted or source_filter or later:
+        if author or tag or q or wip or noted or source_filter or later or has_ao3_filters:
             view = "all"
         else:
             view = "since" if counts["since"] else "unread" if counts["unread"] else "all"
     context = overview_query(
         view, q, sort, author=author, tag=tag, wip=wip, noted=noted,
-        source=source_filter, later=later, page=page_num,
+        source=source_filter, later=later, page=page_num, ao3_filters=af_for_sidebar,
     )
     tabs = []
     for key, label in VIEWS.items():
@@ -1192,7 +1727,7 @@ def overview_html(
         url = escape(home_url(**{**context, "view": key, "page": 1}))
         tabs.append(f'<a href="{url}"{current_tab}>{label} <span>{counts[key]}</span></a>')
     view_key = {"since": "after_visit", "unread": "unread", "failed": "failed"}.get(view)
-    view_rows_before_source = [row for row in rows if view_key is None or row[view_key]]
+    view_rows_before_source = [row for row in af_filtered_rows if view_key is None or row[view_key]]
     view_rows = [
         row for row in view_rows_before_source
         if _matches_source(row["sources"], source_filter) and (not later or row["is_later"])
@@ -1203,7 +1738,7 @@ def overview_html(
     history_src_count = sum(r["in_history"] for r in view_rows_before_source)
     history_only_count = sum(r["in_history"] and not r["in_bookmark"] for r in view_rows_before_source)
     later_count = sum(r["is_later"] for r in view_rows_before_source)
-    wip_url = escape(home_url(**{**context, "wip": not wip, "page": 1}))
+    wip_url = escape(home_url(**{**context, "wip": not wip, "page": 1, "ao3_filters": {**af_for_sidebar, "complete": "" if wip else af_for_sidebar.get("complete", "")}}))
     noted_url = escape(home_url(**{**context, "noted": not noted, "page": 1}))
     source_pills = ""
     if has_any_history:
@@ -1219,28 +1754,84 @@ def overview_html(
         if later_count > 0 or later:
             later_url = escape(home_url(**{**context, "later": not later, "page": 1}))
             source_pills += f'<a class="filter-chip{" is-active" if later else ""}" href="{later_url}">稍后再看 <span>{later_count}</span></a>'
+    translated_cnt = sum(bool(r.get("has_translation")) for r in view_rows)
+    tr_toggle_af = {**af_for_sidebar}
+    if tr_toggle_af.get("translated") == "1":
+        tr_toggle_af.pop("translated", None)
+    else:
+        tr_toggle_af["translated"] = "1"
+    tr_url = escape(home_url(**{**context, "page": 1, "ao3_filters": tr_toggle_af}))
+    translated_pill = (
+        f'<a class="filter-chip{" is-active" if af_for_sidebar.get("translated") == "1" else ""}" href="{tr_url}">已有译文 <span>{translated_cnt}</span></a>'
+        if translated_cnt > 0 or af_for_sidebar.get("translated") == "1" else ""
+    )
     extra_pills = (f'<div class="sub-filters" aria-label="快捷筛选">{source_pills}'
                    f'<a class="filter-chip{" is-active" if wip else ""}" href="{wip_url}">连载中 <span>{wip_count}</span></a>'
                    f'<a class="filter-chip{" is-active" if noted else ""}" href="{noted_url}">含书签备注 <span>{noted_count}</span></a>'
+                   f'{translated_pill}'
                    f'</div>')
     chip_parts = []
     if author:
-        clear_url = escape(home_url(view, q, sort, tag=tag, wip=wip, noted=noted, source=source_filter, later=later))
+        clear_url = escape(home_url(view, q, sort, tag=tag, wip=wip, noted=noted, source=source_filter, later=later, ao3_filters=af_for_sidebar))
         chip_parts.append(f'<span class="active-chip">作者 · <strong>{escape(author)}</strong> <a href="{clear_url}" aria-label="清除作者筛选">×</a></span>')
     if tag:
-        clear_url = escape(home_url(view, q, sort, author=author, wip=wip, noted=noted, source=source_filter, later=later))
+        clear_url = escape(home_url(view, q, sort, author=author, wip=wip, noted=noted, source=source_filter, later=later, ao3_filters=af_for_sidebar))
         chip_parts.append(f'<span class="active-chip">标签 · <strong>{escape(tag)}</strong> <a href="{clear_url}" aria-label="清除标签筛选">×</a></span>')
     if source_filter:
-        clear_url = escape(home_url(view, q, sort, author=author, tag=tag, wip=wip, noted=noted, later=later))
+        clear_url = escape(home_url(view, q, sort, author=author, tag=tag, wip=wip, noted=noted, later=later, ao3_filters=af_for_sidebar))
         src_label = {"bookmark": "书签", "history": "阅读历史", "history_only": "仅历史"}[source_filter]
         chip_parts.append(f'<span class="active-chip">来源 · <strong>{src_label}</strong> <a href="{clear_url}" aria-label="清除来源筛选">×</a></span>')
     if later:
-        clear_url = escape(home_url(view, q, sort, author=author, tag=tag, wip=wip, noted=noted, source=source_filter))
+        clear_url = escape(home_url(view, q, sort, author=author, tag=tag, wip=wip, noted=noted, source=source_filter, ao3_filters=af_for_sidebar))
         chip_parts.append(f'<span class="active-chip">稍后再看 <a href="{clear_url}" aria-label="清除稍后再看筛选">×</a></span>')
     if wip:
         chip_parts.append(f'<span class="active-chip">连载中 <a href="{wip_url}" aria-label="清除连载中筛选">×</a></span>')
     if noted:
         chip_parts.append(f'<span class="active-chip">含书签备注 <a href="{noted_url}" aria-label="清除书签备注筛选">×</a></span>')
+
+    for key in AO3_MULTI_FILTER_KEYS:
+        vals = af_for_sidebar.get(key) or []
+        prefix_lbl = "包含" if key.startswith("inc_") else "排除"
+        for val in vals:
+            next_af = {**af_for_sidebar, key: [v for v in vals if v != val]}
+            if not next_af[key]:
+                next_af.pop(key, None)
+            c_url = escape(home_url(view, q, sort, author=author, tag=tag, wip=wip, noted=noted, source=source_filter, later=later, ao3_filters=next_af))
+            chip_parts.append(f'<span class="active-chip">{prefix_lbl} · <strong>{escape(val)}</strong> <a href="{c_url}" aria-label="清除筛选">×</a></span>')
+    if af_for_sidebar.get("complete") in ("complete", "wip") and not wip:
+        c_af = {k: v for k, v in af_for_sidebar.items() if k != "complete"}
+        c_url = escape(home_url(view, q, sort, author=author, tag=tag, wip=False, noted=noted, source=source_filter, later=later, ao3_filters=c_af))
+        c_lbl = "仅已完结" if af_for_sidebar["complete"] == "complete" else "仅连载中"
+        chip_parts.append(f'<span class="active-chip">{c_lbl} <a href="{c_url}" aria-label="清除状态筛选">×</a></span>')
+    if af_for_sidebar.get("translated") == "1":
+        chip_parts.append(f'<span class="active-chip">已有 AI 译文 <a href="{tr_url}" aria-label="清除译文筛选">×</a></span>')
+    if af_for_sidebar.get("words_from") or af_for_sidebar.get("words_to"):
+        c_af = {k: v for k, v in af_for_sidebar.items() if k not in ("words_from", "words_to")}
+        c_url = escape(home_url(view, q, sort, author=author, tag=tag, wip=wip, noted=noted, source=source_filter, later=later, ao3_filters=c_af))
+        w_txt = f"{af_for_sidebar.get('words_from') or '0'} ~ {af_for_sidebar.get('words_to') or '∞'} 字"
+        chip_parts.append(f'<span class="active-chip">字数 · <strong>{escape(w_txt)}</strong> <a href="{c_url}" aria-label="清除字数筛选">×</a></span>')
+    if af_for_sidebar.get("date_from") or af_for_sidebar.get("date_to"):
+        c_af = {k: v for k, v in af_for_sidebar.items() if k not in ("date_from", "date_to")}
+        c_url = escape(home_url(view, q, sort, author=author, tag=tag, wip=wip, noted=noted, source=source_filter, later=later, ao3_filters=c_af))
+        d_txt = f"{af_for_sidebar.get('date_from') or '...'} 至 {af_for_sidebar.get('date_to') or '...'}"
+        chip_parts.append(f'<span class="active-chip">更新日期 · <strong>{escape(d_txt)}</strong> <a href="{c_url}" aria-label="清除日期筛选">×</a></span>')
+    for extra_key, extra_lbl in (("inc_tags", "包含标签"), ("exc_tags", "排除标签")):
+        extra_list = _split_tag_list(af_for_sidebar.get(extra_key, ""))
+        for idx, tval in enumerate(extra_list):
+            rem_list = [item for j, item in enumerate(extra_list) if j != idx]
+            c_af = dict(af_for_sidebar)
+            if rem_list:
+                c_af[extra_key] = ", ".join(rem_list)
+            else:
+                c_af.pop(extra_key, None)
+            c_url = escape(home_url(view, q, sort, author=author, tag=tag, wip=wip, noted=noted, source=source_filter, later=later, ao3_filters=c_af))
+            chip_parts.append(f'<span class="active-chip">{extra_lbl} · <strong>{escape(tval)}</strong> <a href="{c_url}" aria-label="清除标签筛选">×</a></span>')
+    if af_for_sidebar.get("scope") in ("meta", "body"):
+        c_af = {k: v for k, v in af_for_sidebar.items() if k != "scope"}
+        c_url = escape(home_url(view, q, sort, author=author, tag=tag, wip=wip, noted=noted, source=source_filter, later=later, ao3_filters=c_af))
+        scope_lbl = "仅元数据" if af_for_sidebar["scope"] == "meta" else "仅正文/译文"
+        chip_parts.append(f'<span class="active-chip">搜索范围 · <strong>{scope_lbl}</strong> <a href="{c_url}" aria-label="清除搜索范围筛选">×</a></span>')
+
     filters = ""
     if chip_parts:
         filters = (f'<div class="active-filters">{"".join(chip_parts)}'
@@ -1273,11 +1864,11 @@ def overview_html(
     page_rows = matched[(current_page - 1) * PER_PAGE : current_page * PER_PAGE]
     page_context = overview_query(
         view, q, sort, author=author, tag=tag, wip=wip, noted=noted,
-        source=source_filter, later=later, page=current_page,
+        source=source_filter, later=later, page=current_page, ao3_filters=af_for_sidebar,
     )
-    rendered = "".join(overview_row(row, page_context, show_source_badge=has_any_history) for row in page_rows)
+    rendered = "".join(overview_row(row, page_context, show_source_badge=has_any_history, search_words=words) for row in page_rows)
     if not rendered:
-        empty = "没有匹配的作品。" if (author or tag or q or wip or noted or source_filter or later) and not view_rows else {
+        empty = "没有匹配的作品。" if (author or tag or q or wip or noted or source_filter or later or has_ao3_filters) and not view_rows else {
             "all": "归档里还没有作品。", "since": "上次访问后没有新变更。",
             "unread": "没有未读更新。", "failed": "没有抓取问题。",
         }[view]
@@ -1298,7 +1889,11 @@ def overview_html(
                    if total_pages > 1 else f"共 {total_matched} 篇作品")
     options = "".join(f'<option value="{key}"{" selected" if key == sort else ""}>排序：{label}</option>'
                       for key, label in SORTS.items())
-    hidden = hidden_fields({key: value for key, value in context.items() if key not in {"q", "sort", "page"}})
+    scope_options = "".join(
+        f'<option value="{key}"{" selected" if key == search_scope else ""}>{label}</option>'
+        for key, label in (("all", "搜全库"), ("meta", "仅元数据"), ("body", "仅正文"))
+    )
+    hidden = hidden_fields({key: value for key, value in context.items() if key not in {"q", "sort", "page", "scope"}})
     toolbar = f"""<div class="controls">
   <div class="controls-top">
     <div class="controls-tabs-wrap"><nav class="tabs" aria-label="作品筛选">{''.join(tabs)}</nav>{extra_pills}</div>
@@ -1306,7 +1901,8 @@ def overview_html(
   </div>
   <form class="search" method="get" action="/">{hidden}
     <label class="sr-only" for="search">搜索作品</label>
-    <input type="search" id="search" name="q" placeholder="搜索 ID、标题、作者、原作、CP、角色、标签、简介或书签备注（回车搜索）…" maxlength="200" value="{escape(q)}">
+    <input type="search" id="search" name="q" placeholder="搜索标题、作者、标签、简介、正文或译文（回车搜索）…" maxlength="200" value="{escape(q)}">
+    <label class="sr-only" for="search-scope">搜索范围</label><select id="search-scope" name="scope" data-auto-submit>{scope_options}</select>
     <label class="sr-only" for="sort">排序方式</label><select id="sort" name="sort" data-auto-submit>{options}</select>
     <button class="button js-hide" type="submit">应用</button>
     <span class="result-count muted">{count_label}</span>
@@ -1335,14 +1931,44 @@ def overview_html(
             '<a class="text-link" href="/account">账号安全</a> 在线校验并转为加密存储或仅保存 Cookie，随后可从 .env 移除。</p>'
         )
     pagination = _pagination_html(page_context, current_page, total_pages)
+    sidebar_html = _ao3_filter_sidebar_html(
+        context, af_for_sidebar, facets, all_facet_tags,
+        view=view, q=q, sort=sort, wip=wip, noted=noted,
+        source_filter=source_filter, later=later,
+    )
+    active_filter_cnt = _count_active_ao3_filters(af_for_sidebar)
+    filter_badge = f'<span class="filter-badge">{active_filter_cnt}</span>' if active_filter_cnt else ""
+    filter_toggle_btn = (
+        f'<button type="button" class="button small mobile-filter-btn" id="ao3-filter-open" '
+        f'aria-controls="ao3-filter-sidebar" aria-expanded="false">'
+        f'{_svg("filter")}<span>筛选</span>{filter_badge}</button>'
+    )
     return page("作品总览", f"""
-<div class="page-heading sr-only"><h1>作品总览</h1><span class="muted">{count_label}</span></div>
-{credential_banner}{panel}{toolbar}{filters}
-<section class="results" aria-label="{VIEWS[view]}">
-<ul class="work-list" role="list">{rendered}</ul>{pagination}</section>""", dashboard=True, active_nav="overview", logout_proof=backup_proof(reader["id"]))
+<div class="library-header">
+  <div>
+    <h1 class="library-title">已归档作品库</h1>
+    <p class="library-subtitle muted">{count_label}</p>
+  </div>
+</div>
+{credential_banner}{panel}
+<div class="library-layout">
+  <div class="library-main">
+    {toolbar}{filters}
+    <section class="results" aria-label="{VIEWS[view]}">
+      <ul class="work-list" role="list">{rendered}</ul>{pagination}
+    </section>
+  </div>
+  {sidebar_html}
+</div>""", dashboard=True, active_nav="overview", logout_proof=backup_proof(reader["id"]), filter_toggle_html=filter_toggle_btn)
 
 
-def overview_row(row: dict, context: dict[str, str], *, show_source_badge: bool = False) -> str:
+def overview_row(
+    row: dict,
+    context: dict[str, str],
+    *,
+    show_source_badge: bool = False,
+    search_words: list[str] | None = None,
+) -> str:
     wid, record = row["id"], row["record"]
     view, sort = context["view"], context["sort"]
     versions_url = escape(with_query(f"/works/{wid}", context))
@@ -1389,6 +2015,14 @@ def overview_row(row: dict, context: dict[str, str], *, show_source_badge: bool 
         if not hist_items:
             hist_items.append('<span class="hist-tag">已记录</span>')
         about_sections.append(f'<div class="card-history"><span class="hist-label">阅读历史</span>{"".join(hist_items)}</div>')
+    if row.get("body_match"):
+        hit = row["body_match"]
+        about_sections.append(
+            '<div class="card-match-snippet">'
+            f'<span class="match-label">{escape(hit["source"])}命中</span>'
+            f'<p class="match-excerpt">{_highlight_snippet(hit["snippet"], search_words or [])}</p>'
+            '</div>'
+        )
     card_about = f'<div class="card-about">{"".join(about_sections)}</div>' if about_sections else ""
 
     unread = '<span class="unread-label"><i></i>未读</span>' if row["unread"] else ""
@@ -1399,6 +2033,7 @@ def overview_row(row: dict, context: dict[str, str], *, show_source_badge: bool 
         elif row["in_history"]:
             source_badge = '<span class="source-badge is-history">仅历史</span>'
     meta_badge = '<span class="meta-only-badge">仅索引</span>' if row["is_metadata_only"] else ""
+    translated_badge = '<span class="translated-badge" title="本地已存 AI 译文">已译</span>' if row.get("has_translation") else ""
     labels = row[{"since": "since_labels", "unread": "unread_labels"}.get(view, "labels")]
     changes = "".join(f"<li>{escape(label)}</li>" for label in labels[:2])
     if len(labels) > 2:
@@ -1450,7 +2085,7 @@ def overview_row(row: dict, context: dict[str, str], *, show_source_badge: bool 
     return f"""<li class="{row_cls}">
 <div class="row-head">
   <div class="row-title-group">{rating_badge}<h2 class="row-title"><a href="{title_url}">{title}</a></h2>{byline}</div>
-  <div class="row-head-right">{unread}{source_badge}{meta_badge}{kind_line}{badge}{failure}{chapter_count}{word_count}</div>
+  <div class="row-head-right">{unread}{translated_badge}{source_badge}{meta_badge}{kind_line}{badge}{failure}{chapter_count}{word_count}</div>
 </div>
 {card_body}
 <div class="work-footer">
@@ -1812,8 +2447,10 @@ def work_html(archive: Archive, reader: dict, wid: str, params: dict[str, str]) 
         times = f"抓取 {date_label(version.captured_at)}" if version.origin != "metadata" else (
             f"记录 {date_label(event['happened_at'])}" if event else "资料快照")
         node_cls = "v-node" + (" is-latest" if index == len(order) - 1 else "") + (" is-unread" if is_unread else "")
+        has_tr = bool(version.document_digest and archive.list_translations(version.document_digest))
+        tr_badge = '<span class="translated-badge">已译</span>' if has_tr else ""
         timeline.append(f"""<li class="{node_cls}"><div class="timeline-head"><div class="timeline-title"><strong>{escape(version_name(version, index + 1))}</strong>
-{mark}<span class="muted">{kind}</span></div><div class="row-actions">{link}{version_files(wid, version, back)}</div></div>
+{mark}{tr_badge}<span class="muted">{kind}</span></div><div class="row-actions">{link}{version_files(wid, version, back)}</div></div>
 <p class="muted timeline-stamp">{times}</p>{issue}<ul class="change-labels">{labels_html}</ul></li>""")
     historical = []
     for event in events:
@@ -1834,6 +2471,8 @@ def article_html(
     back: dict[str, str] | None = None, fallback: bool = False,
     version_ctx: tuple[int, int, int | None] | None = None,
     logout_proof: str = "",
+    ai_settings: TranslationSettings | None = None,
+    saved_translations: list[dict[str, Any]] | None = None,
 ) -> str:
     values = article.values(version.metadata)
     title = " / ".join(values.pop("标题", ())) or work_title(wid, version.metadata)
@@ -1871,20 +2510,23 @@ def article_html(
                 f'<summary>章节目录 · {total_chapters} 章</summary><ol class="toc-list">{catalog}</ol></details></div>'
                 if total_chapters > 1 else "")
 
-    def note(label: str, nodes: Fragment, heading: str = "h3", *, overline: str = "") -> str:
+    def note(label: str, nodes: Fragment, heading: str = "h3", *, overline: str = "", prefix: str = "") -> str:
         if not nodes:
             return ""
         sub = f'<span class="note-overline">{overline}</span>' if overline else ""
-        return f'<section class="article-note">{sub}<{heading}>{label}</{heading}>{reading_html(nodes)}</section>'
+        rendered_nodes = reading_blocks_html(nodes, prefix) if prefix else reading_html(nodes)
+        return f'<section class="article-note">{sub}<{heading}>{label}</{heading}>{rendered_nodes}</section>'
 
     chapters = []
     for index, chapter in enumerate(article.chapters, 1):
+        ch_idx = index - 1
         step_label = f'<small class="chapter-step">{index} / {total_chapters}</small>' if total_chapters > 1 else ""
-        chapters.append(f"""<section class="article-chapter" id="chapter_{index}">
-<h2 class="chapter-heading"><span>{escape(chapter_heading(chapter, index))}</span>{step_label}</h2>
-{note("章节简介", chapter.summary, overline="CHAPTER SUMMARY")}{note("章首作者附注", chapter.start_notes, overline="CHAPTER NOTE")}
-<div class="article-prose">{reading_html(chapter.body)}</div>
-{note("章末作者附注", chapter.end_notes, overline="END NOTE")}</section>""")
+        ch_heading_txt = escape(chapter_heading(chapter, index))
+        chapters.append(f"""<section class="article-chapter" id="chapter_{index}" data-chapter-index="{ch_idx}">
+<h2 class="chapter-heading"><span data-tkey="ch.{ch_idx}.title">{ch_heading_txt}</span>{step_label}</h2>
+{note("章节简介", chapter.summary, overline="CHAPTER SUMMARY", prefix=f"ch.{ch_idx}.summary")}{note("章首作者附注", chapter.start_notes, overline="CHAPTER NOTE", prefix=f"ch.{ch_idx}.start_notes")}
+<div class="article-prose">{reading_blocks_html(chapter.body, f"ch.{ch_idx}.body")}</div>
+{note("章末作者附注", chapter.end_notes, overline="END NOTE", prefix=f"ch.{ch_idx}.end_notes")}</section>""")
     overview_url = escape(home_url(**back)) if back else "/"
     versions_url = escape(with_query(f"/works/{wid}", back))
     availability = ('<p class="notice">当前版本缺少可读正文，正在显示最近一份留存版。</p>'
@@ -1909,10 +2551,60 @@ def article_html(
         if total_chapters > 1 else ""
     )
     fab_cls = "reader-fab has-bottom-nav" if total_chapters > 1 else "reader-fab"
-    summary_block = note("作品简介", summary, "h2", overline="SUMMARY")
-    start_note_block = note("作品首注", article.sections.get("作品首注", []), "h2", overline="AUTHOR'S NOTE")
+    summary_block = note("作品简介", summary, "h2", overline="SUMMARY", prefix="meta.summary")
+    start_note_block = note("作品首注", article.sections.get("作品首注", []), "h2", overline="AUTHOR'S NOTE", prefix="meta.start_notes")
     front_cls = "front-matter-grid is-pair" if (summary_block and start_note_block) else "front-matter-grid"
     front_matter = f'<div class="{front_cls}">{summary_block}{start_note_block}</div>' if (summary_block or start_note_block) else ""
+
+    t_enabled = bool(ai_settings and ai_settings.enabled)
+    t_mode = ai_settings.mode if ai_settings else "on_demand"
+    t_lang = ai_settings.target_lang if ai_settings else "简体中文"
+    has_saved_tr = bool(saved_translations)
+    show_ai_bar = t_enabled or has_saved_tr
+    active_prof = ai_settings.active_profile() if ai_settings else None
+    prof_label = f"{active_prof.name} · {active_prof.model}" if active_prof else "未配置服务商"
+    tr_base = article_url(wid, version.id)
+    ai_bar_html = ""
+    if show_ai_bar:
+        saved_badge_txt = (
+            f"本地译文已就绪（{saved_translations[0]['target_lang']}）"
+            if has_saved_tr else ("已启用自动存库翻译" if t_mode == "on_capture" else "阅读页一次性翻译（可手动保存）")
+        )
+        ai_bar_html = f"""<section class="ai-translate-bar" id="ai-translate-bar"
+  data-wid="{escape(wid)}" data-vid="{version.id}" data-proof="{escape(logout_proof)}"
+  data-total-chapters="{total_chapters}" data-enabled="{1 if t_enabled else 0}"
+  data-mode="{escape(t_mode)}" data-target-lang="{escape(t_lang)}"
+  data-has-saved="{1 if has_saved_tr else 0}" aria-label="AI 翻译控制栏">
+  <div class="ai-bar-top">
+    <div class="ai-bar-title">
+      {_svg("translate")}
+      <strong>AI 翻译</strong>
+      <span class="ai-bar-status" id="ai-tr-status">{escape(saved_badge_txt)}</span>
+      <span class="muted ai-bar-provider">{escape(prof_label)}</span>
+    </div>
+    <div class="ai-view-switch" role="group" aria-label="译文视图切换">
+      <button type="button" data-tr-view="original" class="is-active">原文</button>
+      <button type="button" data-tr-view="translated">译文</button>
+      <button type="button" data-tr-view="bilingual">双语对照</button>
+    </div>
+  </div>
+  <div class="ai-bar-actions">
+    <button type="button" class="button small primary" id="ai-tr-chapter-btn"{"" if t_enabled else " hidden"}>{"翻译正文" if total_chapters <= 1 else "翻译当前章"}</button>
+    <button type="button" class="button small" id="ai-tr-all-btn"{"" if (t_enabled and total_chapters > 1) else " hidden"}>逐章翻译全文</button>
+    <button type="button" class="button small" id="ai-tr-stop-btn" hidden>停止</button>
+    <button type="button" class="button small tonal" id="ai-tr-save-btn" hidden>保存本次译文到本地</button>
+    <button type="button" class="button small danger-outline" id="ai-tr-delete-btn"{"" if has_saved_tr else " hidden"}>清除本地译文</button>
+    <span class="ai-export-links" id="ai-tr-exports"{"" if has_saved_tr else " hidden"}>
+      <a class="text-link" href="{escape(tr_base)}/md?translated=1">导出译文 (.md)</a>
+      <a class="text-link" href="{escape(tr_base)}/md?bilingual=1">导出双语 (.md)</a>
+    </span>
+    <details class="ai-glossary-inline"><summary>临时术语备注</summary>
+      <textarea id="ai-tr-glossary" rows="2" placeholder="每行一条，例如：Sherlock=夏洛克">{escape(active_prof.glossary_notes if active_prof else "")}</textarea>
+    </details>
+  </div>
+  <p class="ai-bar-progress muted" id="ai-tr-progress" hidden></p>
+</section>"""
+
     contents = f"""<div class="reading-progress" id="reading-progress" aria-hidden="true"></div>
 <nav class="breadcrumbs reader-breadcrumbs">
   <div class="crumb-links"><a href="{overview_url}">← 作品总览</a><span aria-hidden="true">/</span>
@@ -1931,10 +2623,16 @@ def article_html(
     </div>
     {toc_html}
     <div class="side-card">
-      <div class="overline-label">TYPOGRAPHY · 阅读排版</div>
+      <div class="overline-label">TYPOGRAPHY · 排版与护眼</div>
+      <div class="reader-eye-pills" role="group" aria-label="快捷阅读底色">
+        <button type="button" class="eye-pill" data-eye-theme="day">纸白</button>
+        <button type="button" class="eye-pill" data-eye-theme="sepia">羊皮纸护眼</button>
+        <button type="button" class="eye-pill" data-eye-theme="night">夜间深色</button>
+      </div>
       <div class="reader-prefs">
         <label><span>字体</span><select id="reader-font">
           <option value="sans">现代黑体</option><option value="wenkai">霞鹜文楷（屏显）</option>
+          <option value="misans">MiSans（小米兰亭）</option>
           <option value="serif">优雅衬线</option><option value="kaiti">系统楷体</option>
           <option value="system">系统默认</option>
         </select></label>
@@ -1949,17 +2647,18 @@ def article_html(
       </div>
     </div>
   </aside>
-  <article class="article reader-sheet-wide">
+  <article class="article reader-sheet-wide" id="reader-article-root" data-tr-view="original">
     <header class="reader-head-compact">
       <div class="reader-title-row">
-        <h1>{escape(title)}</h1>
+        <h1 data-tkey="meta.title">{escape(title)}</h1>
         <p class="muted article-author">{author}</p>
       </div>
       <a class="text-link muted" href="https://archiveofourown.org/works/{wid}" rel="noreferrer" target="_blank">AO3 #{wid} ↗</a>
     </header>
+    {ai_bar_html}
     {availability}
     {front_matter}
-    {''.join(chapters)}{note("作品尾注", article.sections.get("作品尾注", []), "h2", overline="AFTERWORD")}
+    {''.join(chapters)}{note("作品尾注", article.sections.get("作品尾注", []), "h2", overline="AFTERWORD", prefix="meta.end_notes")}
   </article>
 </div>
 {bottom_nav}
@@ -2098,6 +2797,181 @@ def _live_tone_class(tone: str) -> str:
     }.get(tone, "is-info")
 
 
+def _ai_translation_card_html(archive: Archive, proof_val: str) -> str:
+    t_settings = archive.translation_settings()
+    config_json = json.dumps(t_settings.to_public_dict(), ensure_ascii=False)
+    presets_json = json.dumps(ao3_translate.PROVIDER_PRESETS, ensure_ascii=False)
+    default_prompt = ao3_translate.DEFAULT_SYSTEM_PROMPT
+    preset_opts = "".join(
+        f'<option value="{escape(k)}">{escape(v["label"])}</option>'
+        for k, v in ao3_translate.PROVIDER_PRESETS.items()
+    )
+    proto_opts = "".join(
+        f'<option value="{p}">{lbl}</option>'
+        for p, lbl in (
+            ("openai_compatible", "OpenAI 兼容 (Chat Completions)"),
+            ("anthropic", "Anthropic (Messages)"),
+            ("gemini", "Google Gemini (generateContent)"),
+        )
+    )
+    return f"""<section class="account-card is-full" id="ai-settings-root"
+  data-proof="{escape(proof_val)}"
+  data-ai-config="{escape(config_json)}"
+  data-ai-presets="{escape(presets_json)}"
+  data-ai-default-prompt="{escape(default_prompt)}">
+  <div class="account-card-head">
+    <div>
+      <h2>AI 翻译设置</h2>
+      <p class="muted">自定义大语言模型服务商与参数；API Key 使用本地密钥文件 Fernet 加密存储，永不暴露给浏览器。</p>
+    </div>
+    <label class="inline-switch">
+      <input type="checkbox" id="ai-enabled"{' checked' if t_settings.enabled else ''}>
+      <span>启用 AI 翻译</span>
+    </label>
+  </div>
+
+  <div class="ai-global-grid">
+    <div class="ai-mode-group" role="radiogroup" aria-label="AI 翻译时机模式">
+      <label class="ai-mode-card">
+        <input type="radio" name="ai_mode" value="on_demand"{' checked' if t_settings.mode == 'on_demand' else ''}>
+        <div>
+          <strong>仅阅读页一次性翻译</strong>
+          <small>后台抓取时不消耗额度；在阅读页点击即可即时翻译，并提供「保存译文到本地」按钮按需留存。</small>
+        </div>
+      </label>
+      <label class="ai-mode-card">
+        <input type="radio" name="ai_mode" value="on_capture"{' checked' if t_settings.mode == 'on_capture' else ''}>
+        <div>
+          <strong>抓取时自动翻译并储存翻译件</strong>
+          <small>书签新作品或章节更新入库时自动按章翻译并存入 SQLite，阅读页打开即可离线阅读或双语对照。</small>
+        </div>
+      </label>
+    </div>
+
+    <div class="settings-fields is-three">
+      <label><span class="field-label">目标语言</span>
+        <input type="text" id="ai-target-lang" value="{escape(t_settings.target_lang)}" placeholder="简体中文">
+      </label>
+      <label><span class="field-label">抓取自动翻译字数上限保护</span>
+        <span class="input-unit"><input type="number" id="ai-max-words" min="0" step="1000" value="{t_settings.max_work_words}"><span>字</span></span>
+        <small>仅限制后台自动翻译防刷额度（0 = 不限）</small>
+      </label>
+      <div class="ai-global-checks">
+        <label class="inline-check"><input type="checkbox" id="ai-skip-same"{' checked' if t_settings.skip_same_language else ''}><span>跳过已是目标语言的作品</span></label>
+        <label class="inline-check"><input type="checkbox" id="ai-tr-meta"{' checked' if t_settings.translate_metadata else ''}><span>同步翻译标题、简介与附注</span></label>
+        <label class="inline-check"><input type="checkbox" id="ai-tr-hist"{' checked' if t_settings.translate_history_only else ''}><span>自动翻译「仅阅读历史」作品</span></label>
+      </div>
+    </div>
+  </div>
+
+  <div class="ai-profiles-layout">
+    <div class="ai-profiles-bar">
+      <div class="ai-profiles-bar-head">
+        <span class="field-label">已保存服务商配置</span>
+        <div class="ai-profiles-btns">
+          <button type="button" class="button small" id="ai-prof-add">+ 新建配置</button>
+          <button type="button" class="button small" id="ai-prof-clone">复制当前</button>
+          <button type="button" class="button small danger-outline" id="ai-prof-del">删除</button>
+        </div>
+      </div>
+      <div id="ai-profiles-list" class="ai-profiles-list" role="listbox" aria-label="服务商配置列表"></div>
+    </div>
+
+    <div class="ai-profile-editor" id="ai-profile-editor">
+      <div class="settings-fields is-three">
+        <label><span class="field-label">快速填充预设</span>
+          <select id="ai-preset-select"><option value="">-- 选择常见服务商预设 --</option>{preset_opts}</select>
+        </label>
+        <label><span class="field-label">配置名称</span>
+          <input type="text" id="ai-prof-name" placeholder="例如：DeepSeek 日常翻译">
+        </label>
+        <label><span class="field-label">接口协议</span>
+          <select id="ai-prof-protocol">{proto_opts}</select>
+        </label>
+      </div>
+
+      <div class="settings-fields">
+        <label><span class="field-label">API Base URL</span>
+          <input type="url" id="ai-prof-url" placeholder="https://api.openai.com/v1">
+        </label>
+        <label><span class="field-label">模型名称 (Model)</span>
+          <div class="ai-model-row">
+            <input type="text" id="ai-prof-model" list="ai-models-datalist" placeholder="例如：gpt-4o-mini / deepseek-chat">
+            <button type="button" class="button small" id="ai-fetch-models-btn">拉取模型</button>
+          </div>
+          <datalist id="ai-models-datalist"></datalist>
+        </label>
+      </div>
+
+      <div class="settings-fields">
+        <label><span class="field-label">API Key</span>
+          <div class="pw-input-wrap">
+            <input type="password" id="ai-prof-apikey" autocomplete="off" placeholder="输入 API Key（本地 Ollama 可留空）">
+            <button type="button" class="button small pw-eye-btn" id="ai-key-eye" aria-label="显示或隐藏 API Key">显示</button>
+          </div>
+          <small id="ai-prof-key-hint">未设置密钥；输入后将在服务端 Fernet 加密存储。</small>
+        </label>
+        <div class="ai-key-clear-wrap">
+          <label class="inline-check"><input type="checkbox" id="ai-prof-clear-key"><span>清除此配置已保存的 API Key</span></label>
+        </div>
+      </div>
+
+      <div class="settings-fields is-three">
+        <label><span class="field-label">Temperature</span>
+          <input type="number" id="ai-prof-temp" min="0" max="2" step="0.05" value="0.3">
+        </label>
+        <label><span class="field-label">Top P（留空使用默认）</span>
+          <input type="number" id="ai-prof-topp" min="0" max="1" step="0.05" placeholder="默认">
+        </label>
+        <label><span class="field-label">单次 Max Tokens</span>
+          <input type="number" id="ai-prof-maxtok" min="256" max="65536" step="256" value="4096">
+        </label>
+        <label><span class="field-label">单批分段字符上限</span>
+          <input type="number" id="ai-prof-chunk" min="400" max="16000" step="200" value="2800">
+          <small>超长章节按段切分防截断</small>
+        </label>
+        <label><span class="field-label">滑动衔接参考段数</span>
+          <input type="number" id="ai-prof-ctx" min="0" max="8" step="1" value="3">
+          <small>附带前文结尾译文保持指代连贯</small>
+        </label>
+        <label><span class="field-label">请求超时（秒）</span>
+          <input type="number" id="ai-prof-timeout" min="10" max="600" step="5" value="120">
+        </label>
+      </div>
+
+      <div class="settings-fields">
+        <label><span class="field-label">系统提示词 (System Prompt) <button type="button" class="text-link" id="ai-reset-prompt-btn">恢复默认提示词</button></span>
+          <textarea id="ai-prof-prompt" rows="4" placeholder="留空将使用内置同人文学专业翻译提示词"></textarea>
+        </label>
+        <label><span class="field-label">自定义术语 / 人名对照备注（可选）</span>
+          <textarea id="ai-prof-glossary" rows="4" placeholder="每行一条，例如：&#10;Sherlock=夏洛克&#10;221B Baker Street=贝克街 221B"></textarea>
+        </label>
+      </div>
+
+      <details class="advanced-settings">
+        <summary>高级请求参数（自定义 Headers / Body JSON）</summary>
+        <div class="settings-fields">
+          <label><span class="field-label">Extra Headers (JSON 对象)</span>
+            <textarea id="ai-prof-headers" rows="2" placeholder='{{"HTTP-Referer": "https://localhost"}}'></textarea>
+          </label>
+          <label><span class="field-label">Extra Body (JSON 对象)</span>
+            <textarea id="ai-prof-body" rows="2" placeholder='{{"reasoning_effort": "low"}}'></textarea>
+          </label>
+        </div>
+      </details>
+
+      <div id="ai-settings-feedback" class="notice" role="status" hidden></div>
+      <div class="auth-actions is-split">
+        <button type="button" class="button" id="ai-test-btn">测试连接</button>
+        <div class="auth-actions-end">
+          <button type="button" class="button primary" id="ai-save-btn">保存 AI 翻译配置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>"""
+
+
 def account_html(
     archive: Archive, reader: dict, *, creds_status: dict, notice: str = "", error: str = "",
     auth_mode: str = "", ao3_user: str = "", cred_job: dict | None = None,
@@ -2143,13 +3017,18 @@ def account_html(
         ao3_user=effective_user,
         has_saved_password=creds_status["has_password"],
     )
+    ai_card = _ai_translation_card_html(archive, proof_val)
 
-    return page("账号与安全", f"""
+    return page("系统设置与账号安全", f"""
 <div class="page-heading">
-  <h1>账号与安全</h1>
+  <div>
+    <h1>系统设置与账号安全</h1>
+    <p class="muted">管理 AI 大模型翻译配置、AO3 登录凭据、站点访问密码与阅读偏好。</p>
+  </div>
 </div>
 {msg_html}{env_tip}
 <div class="account-grid">
+  {ai_card}
   <section class="account-card">
     <div class="account-card-head">
       <h2>AO3 抓取凭据</h2>
@@ -2200,6 +3079,42 @@ def account_html(
       </div>
     </form>
   </section>
+  <section class="account-card is-full">
+    <div class="account-card-head">
+      <h2>前端界面与阅读偏好</h2>
+    </div>
+    <div class="settings-fields is-three">
+      <label><span class="field-label">站点配色主题</span>
+        <select id="settings-theme-mirror">
+          <option value="system">跟随系统</option>
+          <option value="day">纸面典藏（Archive Vault）</option>
+          <option value="sepia">羊皮纸（暖棕）</option>
+          <option value="crimson">经典绯红（AO3）</option>
+          <option value="sage">鼠尾草（护眼绿）</option>
+          <option value="lavender">薰衣草（柔紫）</option>
+          <option value="night">暗夜李子（Night Plum）</option>
+          <option value="dusk">暮夜星辰（深蓝紫）</option>
+          <option value="midnight">暗夜森林（深墨绿）</option>
+        </select>
+      </label>
+      <label><span class="field-label">页面动效偏好</span>
+        <select id="settings-motion-pref">
+          <option value="full">柔和微交互动效（默认）</option>
+          <option value="reduced">减弱动效（Reduced Motion）</option>
+        </select>
+      </label>
+      <label><span class="field-label">阅读页默认字体</span>
+        <select id="settings-font-mirror">
+          <option value="sans">现代黑体</option>
+          <option value="wenkai">霞鹜文楷（屏显）</option>
+          <option value="misans">MiSans（小米兰亭）</option>
+          <option value="serif">优雅衬线</option>
+          <option value="kaiti">系统楷体</option>
+          <option value="system">系统默认</option>
+        </select>
+      </label>
+    </div>
+  </section>
 </div>""", active_nav="account", logout_proof=proof_val)
 
 
@@ -2217,6 +3132,12 @@ def serve(
     wenkai_dir = Path(__file__).with_name("fonts") / "wenkai"
     wenkai_files_dir = wenkai_dir / "files"
     wenkai_css = (wenkai_dir / "style.css").read_bytes() if (wenkai_dir / "style.css").is_file() else b""
+    editorial_dir = Path(__file__).with_name("fonts") / "editorial"
+    editorial_files_dir = editorial_dir / "files"
+    editorial_css = (editorial_dir / "style.css").read_bytes() if (editorial_dir / "style.css").is_file() else b""
+    misans_dir = Path(__file__).with_name("fonts") / "misans"
+    misans_files_dir = misans_dir / "files"
+    misans_css = (misans_dir / "style.css").read_bytes() if (misans_dir / "style.css").is_file() else b""
     allowed_hosts = {"localhost", "127.0.0.1", "::1"} | {
         item.strip().casefold() for item in os.environ.get("WEB_ALLOWED_HOSTS", "").split(",") if item.strip()
     }
@@ -2493,8 +3414,9 @@ def serve(
                 return
             try:
                 target = urlsplit(self.path)
-                query = {key: entries[0] for key, entries in parse_qs(target.query).items()}
-                self.get_route(target.path, query)
+                multi_query = parse_qs(target.query)
+                query = {key: entries[0] for key, entries in multi_query.items()}
+                self.get_route(target.path, query, multi_query)
             except (BrokenPipeError, ConnectionResetError):
                 return
             except sqlite3.Error:
@@ -2504,7 +3426,17 @@ def serve(
                 LOG.exception("处理归档页面失败")
                 self.respond(500, "暂时无法显示这个页面", "text/plain; charset=utf-8")
 
-        def get_route(self, path, query):
+        def _serve_font_file(self, files_dir: Path, fname: str, pattern: str) -> None:
+            fpath = files_dir / fname
+            if re.fullmatch(pattern, fname) and fpath.is_file():
+                self.respond(
+                    200, fpath.read_bytes(), "font/woff2",
+                    cache_control="public, max-age=31536000, immutable",
+                )
+            else:
+                self.respond(404, "找不到字体分片", "text/plain; charset=utf-8")
+
+        def get_route(self, path, query, multi_query=None):
             if path == "/health":
                 self.respond(200, "ok\n", "text/plain; charset=utf-8")
                 return
@@ -2519,15 +3451,30 @@ def serve(
                 self.respond(200, wenkai_css, "text/css; charset=utf-8", cache_control=cache)
                 return
             if path.startswith("/fonts/wenkai/files/"):
-                fname = path.removeprefix("/fonts/wenkai/files/")
-                fpath = wenkai_files_dir / fname
-                if re.fullmatch(r"lxgwwenkaigbscreen-subset-\d+\.woff2", fname) and fpath.is_file():
-                    self.respond(
-                        200, fpath.read_bytes(), "font/woff2",
-                        cache_control="public, max-age=31536000, immutable",
-                    )
-                else:
-                    self.respond(404, "找不到字体分片", "text/plain; charset=utf-8")
+                self._serve_font_file(
+                    wenkai_files_dir, path.removeprefix("/fonts/wenkai/files/"),
+                    r"lxgwwenkaigbscreen-subset-\d+\.woff2",
+                )
+                return
+            if path == "/fonts/editorial/style.css":
+                cache = "public, max-age=31536000, immutable" if editorial_css else "private, no-store"
+                self.respond(200, editorial_css, "text/css; charset=utf-8", cache_control=cache)
+                return
+            if path.startswith("/fonts/editorial/files/"):
+                self._serve_font_file(
+                    editorial_files_dir, path.removeprefix("/fonts/editorial/files/"),
+                    r"(?:source-serif-4|jetbrains-mono)-latin(?:-ext)?-(?:400|500|600|700)-(?:normal|italic)\.woff2",
+                )
+                return
+            if path == "/fonts/misans/style.css":
+                cache = "public, max-age=31536000, immutable" if misans_css else "private, no-store"
+                self.respond(200, misans_css, "text/css; charset=utf-8", cache_control=cache)
+                return
+            if path.startswith("/fonts/misans/files/"):
+                self._serve_font_file(
+                    misans_files_dir, path.removeprefix("/fonts/misans/files/"),
+                    r"MiSans-Regular\.[0-9a-f]+\.\d+\.woff2",
+                )
                 return
             if path == "/favicon.svg":
                 self.respond(200, favicon_svg, "image/svg+xml; charset=utf-8", cache_control="public, max-age=86400")
@@ -2543,7 +3490,7 @@ def serve(
             if not has_auth:
                 archive.ensure_setup_token()
                 if path != "/setup":
-                    if path in {"/backup/status", "/account/credentials/status"}:
+                    if path in {"/backup/status", "/account/credentials/status"} or path.startswith("/api/"):
                         self.respond(401, json.dumps({"error": "setup_required"}), "application/json; charset=utf-8")
                     else:
                         self.respond(303, "", headers={"Location": "/setup"})
@@ -2568,7 +3515,7 @@ def serve(
                 return
 
             if not self.is_authenticated():
-                if path in {"/backup/status", "/account/credentials/status"}:
+                if path in {"/backup/status", "/account/credentials/status"} or path.startswith("/api/"):
                     self.respond(401, json.dumps({"error": "unauthorized"}), "application/json; charset=utf-8")
                     return
                 next_dest = _safe_next(self.path)
@@ -2607,7 +3554,7 @@ def serve(
                     policy=DASHBOARD_POLICY,
                 )
                 return
-            if path == "/account":
+            if path in {"/account", "/settings"}:
                 reader, headers = self.reader_context()
                 creds = archive.ao3_credentials_status()
                 self.respond(
@@ -2620,6 +3567,47 @@ def serve(
                     policy=DASHBOARD_POLICY,
                 )
                 return
+            if path == "/api/tags/suggest":
+                q_tag = query.get("q", "")[:100].strip()
+                q_cf = q_tag.casefold()
+                exclude_cf = {t.casefold() for t in _split_tag_list(query.get("exclude", ""))}
+                req_limit = positive_id(query.get("limit", "")) or 20
+                limit = max(1, min(req_limit, 50))
+                catalog = archive.tag_catalog()
+                filtered = []
+                for item in catalog:
+                    tag_val = item["tag"]
+                    cf = tag_val.casefold()
+                    if cf in exclude_cf:
+                        continue
+                    if q_cf and q_cf not in cf:
+                        continue
+                    rank = (0 if cf == q_cf else 1 if cf.startswith(q_cf) else 2) if q_cf else 0
+                    filtered.append((rank, -item["count"], cf, item))
+                filtered.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+                self.respond_json(200, {"items": [entry[3] for entry in filtered[:limit]]})
+                return
+            tr_info_match = re.fullmatch(r"/api/translate/work/([0-9]+)/([0-9]{1,18})", path)
+            if tr_info_match:
+                wid, vid = tr_info_match.groups()
+                saved = archive.read_article(wid, int(vid))
+                if not saved:
+                    self.respond_json(404, {"error": "找不到该版本正文"})
+                    return
+                version, _ = saved
+                t_settings = archive.translation_settings()
+                req_lang = (query.get("lang") or t_settings.target_lang).strip()
+                saved_tr = archive.get_translation(version.document_digest or "", req_lang)
+                if not saved_tr and version.document_digest:
+                    avail = archive.list_translations(version.document_digest)
+                    if avail:
+                        saved_tr = archive.get_translation(version.document_digest, avail[0]["target_lang"])
+                self.respond_json(200, {
+                    "settings": t_settings.to_public_dict(),
+                    "translation": saved_tr,
+                })
+                return
+            ao3_filters = parse_ao3_filters(multi_query)
             view, sort = query.get("view", ""), query.get("sort", "")
             q = query.get("q", "")[:200].strip()
             view = view if view in VIEWS else ""
@@ -2632,7 +3620,7 @@ def serve(
             page_num = positive_id(query.get("page", "")) or 1
             back = overview_query(
                 view or "all", q, sort, author=author, tag=tag, wip=wip, noted=noted,
-                source=source_val, later=later_val, page=page_num,
+                source=source_val, later=later_val, page=page_num, ao3_filters=ao3_filters,
             )
             latest_match = re.fullmatch(r"/works/([0-9]+)/latest", path)
             if latest_match:
@@ -2642,9 +3630,12 @@ def serve(
                 reader, headers = ({}, {}) if "prefetch" in purpose.lower() else self.reader_context()
                 if saved := archive.read_latest_article(wid):
                     version, article, fallback = saved
+                    t_settings = archive.translation_settings()
+                    saved_trs = archive.list_translations(version.document_digest or "")
                     html = article_html(
                         wid, version, article, back=back, fallback=fallback,
                         logout_proof=backup_proof(reader["id"]) if reader else "",
+                        ai_settings=t_settings, saved_translations=saved_trs,
                     )
                     if reader:
                         try:
@@ -2662,7 +3653,25 @@ def serve(
                     version, article = saved
                     if ext:
                         if ext == "md":
-                            body, mime = article.to_markdown(version.metadata), "text/markdown; charset=utf-8"
+                            is_bi = query.get("bilingual") == "1"
+                            is_tr = query.get("translated") == "1" or is_bi
+                            if is_tr and version.document_digest:
+                                t_settings = archive.translation_settings()
+                                tr_lang = (query.get("lang") or t_settings.target_lang).strip()
+                                tr_doc = archive.get_translation(version.document_digest, tr_lang)
+                                if not tr_doc:
+                                    avail = archive.list_translations(version.document_digest)
+                                    if avail:
+                                        tr_doc = archive.get_translation(version.document_digest, avail[0]["target_lang"])
+                                if not tr_doc:
+                                    self.respond(404, "找不到该版本的已保存译文", "text/plain; charset=utf-8")
+                                    return
+                                body = ao3_translate.translation_to_markdown(
+                                    article, version.metadata, tr_doc["body"], bilingual=is_bi,
+                                )
+                                mime = "text/markdown; charset=utf-8"
+                            else:
+                                body, mime = article.to_markdown(version.metadata), "text/markdown; charset=utf-8"
                         else:
                             body = json.dumps({
                                 "schema_version": 1, "work_id": wid, "version_id": version.id,
@@ -2677,11 +3686,14 @@ def serve(
                     else:
                         reader, headers = self.reader_context()
                         v_ctx = archive.version_info(wid, int(vid))
+                        t_settings = archive.translation_settings()
+                        saved_trs = archive.list_translations(version.document_digest or "")
                         self.respond(
                             200,
                             article_html(
                                 wid, version, article, back=back if query else None,
                                 version_ctx=v_ctx, logout_proof=backup_proof(reader["id"]),
+                                ai_settings=t_settings, saved_translations=saved_trs,
                             ),
                             headers=headers,
                             policy=READER_POLICY,
@@ -2704,7 +3716,7 @@ def serve(
             if path != "/" and not work_match:
                 self.respond(404, page("未找到页面", '<p class="empty">未找到页面或文件。</p>'))
                 return
-            visit = path == "/" and not (view or q or author or tag or wip or noted or source_val or later_val or query.get("page"))
+            visit = path == "/" and not (view or q or author or tag or wip or noted or source_val or later_val or query.get("page") or ao3_filters)
             reader, headers = self.reader_context(visit=visit)
             if work_match:
                 status, html = work_html(archive, reader, work_match[1], {**query, **back})
@@ -2714,6 +3726,7 @@ def serve(
                     archive, reader, view, q, sort, author=author, tag=tag,
                     wip=wip, noted=noted, source=source_val, later=later_val,
                     page_num=page_num, notice=query.get("backup", ""),
+                    ao3_filters=ao3_filters,
                 )
                 self.respond(200, html, headers=headers, policy=DASHBOARD_POLICY)
 
@@ -2732,28 +3745,47 @@ def serve(
                 target = urlsplit(self.path)
                 match = re.fullmatch(r"/works/([0-9]+)/read", target.path)
                 capture_match = re.fullmatch(r"/works/([0-9]+)/capture", target.path)
+                api_paths = {
+                    "/api/ai/settings", "/api/ai/test", "/api/ai/models",
+                    "/api/translate/chapter", "/api/translate/save", "/api/translate/delete",
+                }
+                is_api = target.path in api_paths
                 length = positive_id(self.headers.get("Content-Length", ""))
                 allowed_paths = {
                     "/setup", "/login", "/logout", "/account",
                     "/account/ao3-logout", "/account/credentials/cancel",
                     "/schedule", "/backup", "/overview/seen",
                 }
-                if not (match or capture_match or target.path in allowed_paths) or not 0 < length <= 4096:
-                    if is_fetch:
-                        self.respond_json(400, {"state": "failed", "tone": "error", "message": "请求参数无效"})
+                max_len = (16 * 1024 * 1024) if target.path == "/api/translate/save" else (256 * 1024 if is_api else 4096)
+                if not (match or capture_match or target.path in allowed_paths or is_api) or not 0 < length <= max_len:
+                    if is_fetch or is_api:
+                        self.respond_json(400, {"state": "failed", "tone": "error", "error": "请求参数无效", "message": "请求参数无效"})
                     else:
                         self.respond(400, "请求无效", "text/plain; charset=utf-8")
                     return
-                try:
-                    fields = parse_qs(self.rfile.read(length).decode("utf-8", "replace"),
-                                      keep_blank_values=True, max_num_fields=64)
-                except ValueError:
-                    if is_fetch:
-                        self.respond_json(400, {"state": "failed", "tone": "error", "message": "请求体解析失败"})
-                    else:
-                        self.respond(400, "请求无效", "text/plain; charset=utf-8")
-                    return
-                flat_fields = {key: values[0] for key, values in fields.items()}
+                raw_body = self.rfile.read(length).decode("utf-8", "replace")
+                json_payload: dict[str, Any] = {}
+                fields: dict[str, list[str]] = {}
+                flat_fields: dict[str, str] = {}
+                if is_api:
+                    try:
+                        parsed_json = json.loads(raw_body)
+                        if not isinstance(parsed_json, dict):
+                            raise ValueError("JSON root must be object")
+                        json_payload = parsed_json
+                    except ValueError:
+                        self.respond_json(400, {"ok": False, "error": "JSON 请求体格式无效"})
+                        return
+                else:
+                    try:
+                        fields = parse_qs(raw_body, keep_blank_values=True, max_num_fields=64)
+                    except ValueError:
+                        if is_fetch:
+                            self.respond_json(400, {"state": "failed", "tone": "error", "message": "请求体解析失败"})
+                        else:
+                            self.respond(400, "请求无效", "text/plain; charset=utf-8")
+                        return
+                    flat_fields = {key: values[0] for key, values in fields.items()}
 
                 if target.path == "/setup":
                     self.post_setup(fields)
@@ -2762,28 +3794,38 @@ def serve(
                     self.post_login(flat_fields)
                     return
                 if not archive.has_web_auth():
-                    if is_fetch:
-                        self.respond_json(401, {"state": "failed", "tone": "error", "message": "尚未完成初始化设置"})
+                    if is_fetch or is_api:
+                        self.respond_json(401, {"state": "failed", "tone": "error", "error": "尚未完成初始化设置", "message": "尚未完成初始化设置"})
                     else:
                         self.respond(303, "", headers={"Location": "/setup"})
                     return
                 if not self.is_authenticated():
-                    if is_fetch:
-                        self.respond_json(401, {"state": "failed", "tone": "error", "message": "登录会话已失效，请刷新页面重新登录"})
+                    if is_fetch or is_api:
+                        self.respond_json(401, {"state": "failed", "tone": "error", "error": "登录会话已失效，请刷新页面重新登录", "message": "登录会话已失效，请刷新页面重新登录"})
                     else:
                         self.respond(303, "", headers={"Location": "/login"})
                     return
 
                 rid = self.cookie()
                 if not rid:
-                    if is_fetch:
-                        self.respond_json(400, {"state": "failed", "tone": "error", "message": "未检测到会话 Cookie，请刷新页面重试"})
+                    if is_fetch or is_api:
+                        self.respond_json(400, {"state": "failed", "tone": "error", "error": "未检测到会话 Cookie，请刷新页面重试", "message": "未检测到会话 Cookie，请刷新页面重试"})
                     else:
                         self.respond(400, page("需要会话 Cookie", (
                             '<p class="warning notice">未检测到浏览器会话 Cookie。请确认未禁用 Cookie'
                             '（局域网 HTTP 访问请设置 WEB_COOKIE_SECURE=0），然后返回总览重试。</p>'
                             '<p><a class="button" href="/">返回总览</a></p>'
                         )))
+                    return
+
+                if is_api:
+                    token = str(json_payload.get("proof") or self.headers.get("X-AO3-Proof") or "")
+                    if not re.fullmatch("[0-9a-f]{64}", token) or not hmac.compare_digest(
+                        token.encode("utf-8"), backup_proof(rid).encode("utf-8")
+                    ):
+                        self.respond_json(403, {"ok": False, "error": "请求来源校验失败，请刷新页面重试"})
+                        return
+                    self.post_api(target.path, json_payload)
                     return
 
                 if target.path == "/logout":
@@ -3040,9 +4082,203 @@ def serve(
                 else:
                     self.respond(503, "暂时无法保存账户设置", "text/plain; charset=utf-8")
 
-        def _overview_back(self, query: str) -> dict[str, str]:
-            return {key: values[0] for key, values in parse_qs(query).items()
-                    if key in {"view", "q", "sort", "author", "tag", "wip", "noted", "source", "later", "page"}}
+        def post_api(self, path: str, payload: dict[str, Any]) -> None:
+            def _resolve_profile_and_key(raw_prof: dict[str, Any]) -> tuple[TranslationProviderProfile, str]:
+                prof = TranslationProviderProfile.from_dict(raw_prof)
+                raw_key = str(raw_prof.get("raw_api_key") or "").strip()
+                clear_key = bool(raw_prof.get("clear_api_key", False))
+                if raw_key:
+                    return prof, raw_key
+                if clear_key:
+                    return prof, ""
+                saved_settings = archive.translation_settings()
+                for sp in saved_settings.profiles:
+                    if sp.id == prof.id:
+                        return prof, archive.decrypted_translation_api_key(sp)
+                return prof, ""
+
+            try:
+                if path == "/api/ai/settings":
+                    raw_profiles = payload.get("profiles")
+                    if not isinstance(raw_profiles, list):
+                        raise ValueError("profiles 字段格式无效")
+                    raw_keys: dict[str, str] = {}
+                    clear_keys: set[str] = set()
+                    cleaned_profiles: list[dict[str, Any]] = []
+                    for item in raw_profiles:
+                        if not isinstance(item, dict):
+                            continue
+                        prof_obj = TranslationProviderProfile.from_dict(item)
+                        if prof_obj.extra_headers:
+                            ao3_translate._parse_json_obj(prof_obj.extra_headers, "Extra Headers")
+                        if prof_obj.extra_body:
+                            ao3_translate._parse_json_obj(prof_obj.extra_body, "Extra Body")
+                        rk = str(item.get("raw_api_key") or "").strip()
+                        if rk:
+                            raw_keys[prof_obj.id] = rk
+                        if item.get("clear_api_key"):
+                            clear_keys.add(prof_obj.id)
+                        cleaned_profiles.append(asdict(prof_obj))
+                    settings_obj = TranslationSettings.from_dict({
+                        "enabled": bool(payload.get("enabled", False)),
+                        "mode": str(payload.get("mode") or "on_demand"),
+                        "target_lang": str(payload.get("target_lang") or "简体中文"),
+                        "skip_same_language": bool(payload.get("skip_same_language", True)),
+                        "translate_metadata": bool(payload.get("translate_metadata", True)),
+                        "translate_history_only": bool(payload.get("translate_history_only", False)),
+                        "max_work_words": payload.get("max_work_words", 0),
+                        "active_profile_id": str(payload.get("active_profile_id") or ""),
+                        "profiles": cleaned_profiles,
+                    })
+                    saved = archive.save_translation_settings(
+                        settings_obj, raw_api_keys=raw_keys, clear_api_keys=clear_keys,
+                    )
+                    self.respond_json(200, {"ok": True, "settings": saved.to_public_dict()})
+                    return
+
+                if path == "/api/ai/test":
+                    raw_prof = payload.get("profile")
+                    if not isinstance(raw_prof, dict):
+                        raise ValueError("缺少 profile 配置数据")
+                    prof, api_key = _resolve_profile_and_key(raw_prof)
+                    result = ao3_translate.test_provider_connection(prof, api_key)
+                    self.respond_json(200 if result.get("ok") else 400, result)
+                    return
+
+                if path == "/api/ai/models":
+                    raw_prof = payload.get("profile")
+                    if not isinstance(raw_prof, dict):
+                        raise ValueError("缺少 profile 配置数据")
+                    prof, api_key = _resolve_profile_and_key(raw_prof)
+                    models = ao3_translate.fetch_provider_models(prof, api_key)
+                    self.respond_json(200, {"ok": True, "models": models})
+                    return
+
+                if path == "/api/translate/chapter":
+                    wid = str(payload.get("wid") or "").strip()
+                    vid = positive_id(str(payload.get("vid") or ""))
+                    if not wid.isdecimal() or not vid:
+                        raise ValueError("作品或版本 ID 无效")
+                    saved = archive.read_article(wid, vid)
+                    if not saved:
+                        self.respond_json(404, {"ok": False, "error": "找不到该作品版本"})
+                        return
+                    version, article = saved
+                    t_settings = archive.translation_settings()
+                    if not t_settings.enabled:
+                        raise ValueError("AI 翻译尚未启用，请先在系统设置中开启")
+                    prof_id = str(payload.get("profile_id") or "").strip()
+                    profile = next((p for p in t_settings.profiles if p.id == prof_id), None) or t_settings.active_profile()
+                    if profile is None:
+                        raise ValueError("尚未配置任何 AI 模型服务商，请先前往系统设置添加")
+                    if "glossary_notes" in payload:
+                        profile = replace(profile, glossary_notes=str(payload.get("glossary_notes") or "")[:8000])
+                    api_key = archive.decrypted_translation_api_key(profile)
+                    ch_idx = int(payload.get("chapter_index", 0))
+                    include_front = bool(payload.get("include_front_matter", False)) and t_settings.translate_metadata
+                    raw_prev = payload.get("prev_context") or []
+                    prev_ctx = [
+                        (str(pair[0]), str(pair[1]))
+                        for pair in raw_prev
+                        if isinstance(pair, (list, tuple)) and len(pair) == 2
+                    ]
+                    target_lang = str(payload.get("target_lang") or t_settings.target_lang).strip() or t_settings.target_lang
+                    res = ao3_translate.translate_chapter(
+                        article, version.metadata, ch_idx,
+                        profile=profile, api_key=api_key, target_lang=target_lang,
+                        prev_context=prev_ctx, include_front_matter=include_front,
+                    )
+                    provider_info = f"{profile.name} ({profile.model})"
+                    persisted = False
+                    should_persist = bool(payload.get("persist", False)) or t_settings.mode == "on_capture"
+                    if should_persist and version.document_digest:
+                        existing = archive.get_translation(version.document_digest, target_lang)
+                        body = dict(existing.get("body") or {}) if existing else {}
+                        meta_d = dict(body.get("meta") or {})
+                        if res.get("meta"):
+                            meta_d.update(res["meta"])
+                        ch_map = dict(body.get("chapters") or {})
+                        ch_map[str(ch_idx)] = res["chapter"]
+                        merged = {"meta": meta_d, "chapters": ch_map}
+                        is_complete = len(ch_map) >= len(article.chapters)
+                        archive.save_translation(
+                            version.document_digest, target_lang, merged,
+                            provider_info=provider_info,
+                            status="complete" if is_complete else "partial",
+                        )
+                        persisted = True
+                    self.respond_json(200, {
+                        "ok": True,
+                        "persisted": persisted,
+                        "target_lang": target_lang,
+                        "provider_info": provider_info,
+                        "meta": res.get("meta") or {},
+                        "chapter": res["chapter"],
+                        "tail_context": res.get("tail_context") or [],
+                    })
+                    return
+
+                if path == "/api/translate/save":
+                    wid = str(payload.get("wid") or "").strip()
+                    vid = positive_id(str(payload.get("vid") or ""))
+                    if not wid.isdecimal() or not vid:
+                        raise ValueError("作品或版本 ID 无效")
+                    saved = archive.read_article(wid, vid)
+                    if not saved or not saved[0].document_digest:
+                        self.respond_json(404, {"ok": False, "error": "找不到该作品版本"})
+                        return
+                    version, article = saved
+                    t_settings = archive.translation_settings()
+                    target_lang = str(payload.get("target_lang") or t_settings.target_lang).strip() or t_settings.target_lang
+                    body = payload.get("body")
+                    if not isinstance(body, dict):
+                        raise ValueError("译文内容格式无效")
+                    ch_map = body.get("chapters") if isinstance(body.get("chapters"), dict) else {}
+                    status = str(payload.get("status") or ("complete" if len(ch_map) >= len(article.chapters) else "partial"))
+                    if status not in ("complete", "partial"):
+                        status = "partial"
+                    provider_info = str(payload.get("provider_info") or "")
+                    archive.save_translation(
+                        version.document_digest, target_lang, body,
+                        provider_info=provider_info, status=status,
+                    )
+                    self.respond_json(200, {"ok": True, "target_lang": target_lang, "status": status})
+                    return
+
+                if path == "/api/translate/delete":
+                    wid = str(payload.get("wid") or "").strip()
+                    vid = positive_id(str(payload.get("vid") or ""))
+                    if not wid.isdecimal() or not vid:
+                        raise ValueError("作品或版本 ID 无效")
+                    saved = archive.read_article(wid, vid)
+                    if not saved or not saved[0].document_digest:
+                        self.respond_json(404, {"ok": False, "error": "找不到该作品版本"})
+                        return
+                    version, _ = saved
+                    t_settings = archive.translation_settings()
+                    target_lang = str(payload.get("target_lang") or t_settings.target_lang).strip()
+                    deleted = archive.delete_translation(version.document_digest, target_lang)
+                    if not deleted:
+                        for item in archive.list_translations(version.document_digest):
+                            if archive.delete_translation(version.document_digest, item["target_lang"]):
+                                deleted = True
+                    self.respond_json(200, {"ok": True, "deleted": deleted})
+                    return
+            except (ValueError, RuntimeError) as exc:
+                self.respond_json(400, {"ok": False, "error": str(exc)})
+                return
+
+        def _overview_back(self, query: str) -> dict[str, Any]:
+            allowed_scalar = {"view", "q", "sort", "author", "tag", "wip", "noted", "source", "later", "page", *AO3_SCALAR_FILTER_KEYS}
+            out: dict[str, Any] = {}
+            for key, values in parse_qs(query).items():
+                if key in AO3_MULTI_FILTER_KEYS:
+                    cleaned = [v for v in values if v]
+                    if cleaned:
+                        out[key] = cleaned
+                elif key in allowed_scalar and values:
+                    out[key] = values[0]
+            return out
 
         def post_overview_seen(self, rid: str, query: str, fields: dict[str, str]) -> None:
             token = fields.get("proof", "")

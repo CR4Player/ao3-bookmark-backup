@@ -1522,5 +1522,558 @@ class ReadingHistoryTests(unittest.TestCase):
         self.assertEqual(stats["history_indexed"], 0)
 
 
+class SidebarFilterAndTranslationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.archive = Archive(self.root)
+        self.archive.initialize()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_ao3_sidebar_filters_include_exclude_ranges_and_facets(self):
+        from ao3_web import parse_ao3_filters
+
+        reader, _ = self.archive.reader("", visit=True)
+        w1 = read_work_page(work_page(tags=("Slow Burn", "Fluff"), single=True, count="1/1"))
+        w1.fields["分级"] = ("Teen And Up Audiences",)
+        w1.fields["原作"] = ("Star Trek",)
+        w1.fields["关系标签"] = ("Kirk/Spock",)
+        w2 = read_work_page(work_page(tags=("Angst", "Hurt/Comfort"), count="1/?"))
+        w2.fields["分级"] = ("Mature",)
+        w2.fields["原作"] = ("Sherlock (TV)",)
+        w2.fields["关系标签"] = ("Sherlock/John",)
+        self.archive.save_capture("201", {
+            "title": "星际慢热", "author": "甲", "rating": "Teen And Up Audiences",
+            "fandoms": ["Star Trek"], "relationships": ["Kirk/Spock"],
+            "freeforms": ["Slow Burn", "Fluff"], "language": "English",
+            "chapters": "10/10", "words": 25000, "updated_at": 1765000000,
+            "downloaded_at": "2026-12-01T10:00:00",
+        }, w1, {})
+        self.archive.save_capture("202", {
+            "title": "伦敦雨夜", "author": "乙", "rating": "Mature",
+            "fandoms": ["Sherlock (TV)"], "relationships": ["Sherlock/John"],
+            "freeforms": ["Angst", "Hurt/Comfort"], "language": "中文",
+            "chapters": "3/?", "words": 8000, "updated_at": 1700000000,
+            "downloaded_at": "2026-12-02T10:00:00",
+        }, w2, {})
+        # Mark w1 as having a saved translation
+        ver1 = self.archive.read_latest_article("201")[0]
+        self.archive.save_translation(ver1.document_digest, "简体中文", {"meta": {"title": "星际译名"}, "chapters": {}})
+        reader, _ = self.archive.reader(reader["id"], visit=True)
+
+        base_html = overview_html(self.archive, reader, "all", "", "event")
+        self.assertIn('id="ao3-filter-sidebar"', base_html)
+        self.assertIn("Star Trek", base_html)
+        self.assertIn("Sherlock (TV)", base_html)
+        self.assertIn("已译", base_html)
+
+        # Include rating + fandom
+        af_inc = parse_ao3_filters({"inc_rating": ["Mature"], "inc_fandom": ["Sherlock (TV)"]})
+        html_inc = overview_html(self.archive, reader, "all", "", "event", ao3_filters=af_inc)
+        self.assertIn("伦敦雨夜", html_inc)
+        self.assertNotIn("星际慢热", html_inc)
+
+        # Exclude tag via exc_tags
+        af_exc = parse_ao3_filters({"exc_tags": ["Angst"]})
+        html_exc = overview_html(self.archive, reader, "all", "", "event", ao3_filters=af_exc)
+        self.assertIn("星际慢热", html_exc)
+        self.assertNotIn("伦敦雨夜", html_exc)
+
+        # Word count & completion & translated filter
+        af_range = parse_ao3_filters({"complete": ["complete"], "words_from": ["20000"], "translated": ["1"]})
+        html_range = overview_html(self.archive, reader, "all", "", "event", ao3_filters=af_range)
+        self.assertIn("星际慢热", html_range)
+        self.assertNotIn("伦敦雨夜", html_range)
+
+        # Search matches translated title
+        html_q = overview_html(self.archive, reader, "all", "星际译名", "event")
+        self.assertIn("星际慢热", html_q)
+        self.assertNotIn("伦敦雨夜", html_q)
+
+    def test_multi_profile_ai_settings_encryption_and_public_redaction(self):
+        from ao3_store import TranslationProviderProfile, TranslationSettings
+
+        p1 = TranslationProviderProfile(
+            id="p_deepseek", name="DeepSeek", protocol="openai_compatible",
+            base_url="https://api.deepseek.com/v1", model="deepseek-chat",
+            glossary_notes="Sherlock=夏洛克",
+        )
+        p2 = TranslationProviderProfile(
+            id="p_gemini", name="Gemini", protocol="gemini",
+            base_url="https://generativelanguage.googleapis.com", model="gemini-2.5-flash",
+        )
+        settings = TranslationSettings(
+            enabled=True, mode="on_capture", target_lang="简体中文",
+            max_work_words=50000, active_profile_id="p_deepseek", profiles=(p1, p2),
+        )
+        saved = self.archive.save_translation_settings(
+            settings, raw_api_keys={"p_deepseek": "sk-secret-ds-123", "p_gemini": "gm-secret-456"},
+        )
+        self.assertEqual(self.archive.decrypted_translation_api_key(saved.profiles[0]), "sk-secret-ds-123")
+        self.assertEqual(self.archive.decrypted_translation_api_key(saved.profiles[1]), "gm-secret-456")
+
+        # Verify raw SQLite value does NOT contain plaintext API keys
+        with self.archive.connect(readonly=True) as db:
+            raw_json = db.execute("SELECT value FROM settings WHERE key='ai_translation_settings'").fetchone()[0]
+        self.assertNotIn("sk-secret-ds-123", raw_json)
+        self.assertNotIn("gm-secret-456", raw_json)
+
+        # Public dict never leaks keys
+        pub = saved.to_public_dict()
+        self.assertTrue(pub["profiles"][0]["has_api_key"])
+        self.assertNotIn("api_key_enc", pub["profiles"][0])
+
+        # Re-saving without raw_api_keys preserves existing encrypted keys; clear_api_keys clears one
+        resaved = self.archive.save_translation_settings(
+            TranslationSettings.from_dict(pub), clear_api_keys={"p_gemini"},
+        )
+        self.assertEqual(self.archive.decrypted_translation_api_key(resaved.profiles[0]), "sk-secret-ds-123")
+        self.assertEqual(self.archive.decrypted_translation_api_key(resaved.profiles[1]), "")
+
+    def test_translate_protocols_context_and_truncation_split_retry(self):
+        import ao3_translate
+        from ao3_store import TranslationProviderProfile
+
+        calls = []
+
+        def fake_http(url, *, method="POST", headers=None, payload=None, timeout=120, stop_event=None):
+            calls.append((url, headers, payload))
+            if "anthropic" in url:
+                return {"content": [{"type": "text", "text": "OK"}], "stop_reason": "end_turn"}
+            if "generateContent" in url:
+                return {"candidates": [{"content": {"parts": [{"text": "OK"}]}, "finishReason": "STOP"}]}
+            return {"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}]}
+
+        for proto, base, hdr_key in (
+            ("openai_compatible", "https://api.openai.com/v1", "Authorization"),
+            ("anthropic", "https://api.anthropic.com", "x-api-key"),
+            ("gemini", "https://generativelanguage.googleapis.com", "x-goog-api-key"),
+        ):
+            prof = TranslationProviderProfile(id=proto, protocol=proto, base_url=base, model="m1")
+            res = ao3_translate.test_provider_connection(prof, "k123", http_fn=fake_http)
+            self.assertTrue(res["ok"])
+            self.assertIn(hdr_key, calls[-1][1])
+
+        # Test chunking, AO3 metadata + glossary injection, sliding context & truncation half-split recovery
+        article = read_work_page(work_page(count="1/1", tags=("Sherlock/John",)))
+        prompts_seen = []
+
+        def fake_llm(profile, api_key, messages, *, max_tokens=None, stop_event=None):
+            user_msg = messages[1]["content"]
+            prompts_seen.append(user_msg)
+            json_part = user_msg.split("【待译段落 JSON", 1)[1].split("\n", 1)[1]
+            batch = json.loads(json_part)
+            # Simulate truncation on batch size >= 2
+            if len(batch) >= 2:
+                partial = {next(iter(batch)): "截断一半"}
+                return json.dumps({"translations": partial}, ensure_ascii=False), "length"
+            out = {k: f"译:{v}" for k, v in batch.items()}
+            return json.dumps({"translations": out}, ensure_ascii=False), "stop"
+
+        prof = TranslationProviderProfile(
+            id="p1", protocol="openai_compatible", base_url="https://api.example.com/v1",
+            model="m1", chunk_chars=5000, context_paragraphs=2, glossary_notes="Sherlock=夏洛克",
+        )
+        translated_blocks, tail_ctx = ao3_translate.translate_blocks(
+            ["Paragraph one.", "Paragraph two."],
+            profile=prof, api_key="k", target_lang="简体中文",
+            work_context={"title": "Test", "fandoms": ["Sherlock"], "relationships": ["Sherlock/John"], "characters": ["Sherlock"]},
+            llm_fn=fake_llm,
+        )
+        self.assertEqual(translated_blocks, ["译:Paragraph one.", "译:Paragraph two."])
+        self.assertEqual(len(tail_ctx), 2)
+        self.assertTrue(any("Sherlock=夏洛克" in p for p in prompts_seen))
+        self.assertTrue(any("前文衔接参考" in p and "译:Paragraph one." in p for p in prompts_seen))
+
+        # Language skip & markdown export
+        self.assertFalse(ao3_translate.should_skip_language(article, {"language": "English"}, "简体中文"))
+        self.assertTrue(ao3_translate.should_skip_language(article, {"language": "中文"}, "简体中文"))
+        md_bi = ao3_translate.translation_to_markdown(
+            article, {"title": "Sample"},
+            {"meta": {"title": "示例"}, "chapters": {"0": {"title": "第一章", "body": ["译文段"]}}},
+            bilingual=True,
+        )
+        self.assertIn("> 译文段", md_bi)
+
+    def test_scraper_on_capture_auto_translation_and_error_isolation(self):
+        import ao3_translate
+        from ao3_store import TranslationProviderProfile, TranslationSettings
+
+        prof = TranslationProviderProfile(
+            id="p1", name="TestLLM", protocol="openai_compatible",
+            base_url="https://api.example.com/v1", model="m-fast",
+        )
+        self.archive.save_translation_settings(
+            TranslationSettings(
+                enabled=True, mode="on_capture", target_lang="简体中文",
+                max_work_words=50000, active_profile_id="p1", profiles=(prof,),
+            ),
+            raw_api_keys={"p1": "sk-test"},
+        )
+
+        def ok_llm(profile, api_key, messages, *, max_tokens=None, stop_event=None):
+            user_msg = messages[1]["content"]
+            json_part = user_msg.split("【待译段落 JSON", 1)[1].split("\n", 1)[1]
+            batch = json.loads(json_part)
+            return json.dumps({"translations": {k: f"中文[{v}]" for k, v in batch.items()}}, ensure_ascii=False), "stop"
+
+        cfg = backup.Config(
+            bookmark_user="alice", out_dir=self.root, formats=("html",), delay=0, retries=1,
+            stop_after_idle_pages=0,
+        )
+        client = PageClient(bookmark(101, "示例作品", 100), html_export(), work_page())
+        with patch.object(ao3_translate, "call_llm", side_effect=ok_llm):
+            stats, ok = backup.run_once(cfg, client, self.archive.scan_state("alice"), threading.Event(), archive=self.archive)
+        self.assertTrue(ok)
+        self.assertEqual(stats["new"], 1)
+        ver, _, _ = self.archive.read_latest_article("101")
+        tr = self.archive.get_translation(ver.document_digest, "简体中文")
+        self.assertIsNotNone(tr)
+        self.assertEqual(tr["status"], "complete")
+        self.assertTrue(tr["body"]["chapters"]["0"]["body"])
+
+        # API failure must NOT break work archiving
+        client2 = PageClient(bookmark(102, "失败隔离", 100), html_export(), work_page().replace("示例作品".encode(), "失败隔离".encode()))
+        client2.works[102] = client2.works[101]
+        with patch.object(ao3_translate, "call_llm", side_effect=RuntimeError("LLM quota exceeded")):
+            stats2, ok2 = backup.run_once(cfg, client2, self.archive.scan_state("alice"), threading.Event(), archive=self.archive)
+        self.assertTrue(ok2)
+        self.assertIsNotNone(self.archive.read_latest_article("102"))
+
+    def test_web_ai_settings_reader_translation_save_delete_and_font_routes(self):
+        import http.cookiejar
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        import ao3_translate
+        from ao3_web import serve
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        self.archive.save_capture("101", {
+            "title": "English Story", "author": "Alice", "language": "English",
+            "chapters": "1/1", "words": 500, "downloaded_at": "2026-12-01T10:00:00",
+        }, read_work_page(work_page(count="1/1")), {})
+        setup_token = self.archive.ensure_setup_token()
+
+        server_box = {}
+        bound = threading.Event()
+        thread = threading.Thread(
+            target=serve,
+            args=(self.archive, "127.0.0.1", 0),
+            kwargs={"on_bind": lambda srv: (server_box.setdefault("srv", srv), bound.set())},
+            daemon=True,
+        )
+        thread.start()
+        self.assertTrue(bound.wait(3))
+        srv = server_box["srv"]
+        base = f"http://127.0.0.1:{srv.server_port}"
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), NoRedirect())
+
+        def req_raw(path, data=None, headers=None):
+            req = urllib.request.Request(base + path, data=data, method="POST" if data is not None else "GET", headers=headers or {})
+            try:
+                with opener.open(req, timeout=5) as resp:
+                    return resp.status, resp.headers, resp.read().decode("utf-8")
+            except urllib.error.HTTPError as exc:
+                try:
+                    return exc.code, exc.headers, exc.read().decode("utf-8")
+                finally:
+                    exc.close()
+
+        try:
+            _, _, setup_html_body = req_raw("/setup")
+            setup_proof = setup_html_body.split('name="proof" value="', 1)[1].split('"', 1)[0]
+            req_raw("/setup", urllib.parse.urlencode({
+                "proof": setup_proof, "setup_token": setup_token,
+                "web_password": "password123", "web_password_confirm": "password123",
+            }).encode())
+
+            # Font routes & traversal guard
+            st, hdr, _ = req_raw("/fonts/editorial/style.css")
+            self.assertEqual(st, 200)
+            self.assertIn("text/css", hdr.get("Content-Type", ""))
+            st, _, _ = req_raw("/fonts/misans/style.css")
+            self.assertEqual(st, 200)
+            st, _, _ = req_raw("/fonts/misans/files/../../etc/passwd")
+            self.assertEqual(st, 404)
+
+            # Settings page (/settings alias)
+            st, _, settings_html = req_raw("/settings")
+            self.assertEqual(st, 200)
+            self.assertIn('id="ai-settings-root"', settings_html)
+            proof = settings_html.split('data-proof="', 1)[1].split('"', 1)[0]
+
+            # Save AI translation settings (on_demand mode)
+            ai_payload = {
+                "proof": proof,
+                "enabled": True,
+                "mode": "on_demand",
+                "target_lang": "简体中文",
+                "active_profile_id": "p_custom",
+                "profiles": [{
+                    "id": "p_custom", "name": "MyLLM", "protocol": "openai_compatible",
+                    "base_url": "https://api.example.com/v1", "model": "gpt-4o-mini",
+                    "raw_api_key": "sk-web-secret",
+                }],
+            }
+            st, _, res_body = req_raw(
+                "/api/ai/settings",
+                json.dumps(ai_payload).encode(),
+                {"Content-Type": "application/json", "X-Requested-With": "fetch"},
+            )
+            self.assertEqual(st, 200)
+            self.assertNotIn("sk-web-secret", res_body)
+            self.assertTrue(json.loads(res_body)["ok"])
+
+            # Reader page shows misans option and AI bar
+            st, reader_hdr, reader_html = req_raw("/works/101/latest")
+            self.assertEqual(st, 200)
+            self.assertIn("connect-src 'self'", reader_hdr.get("Content-Security-Policy", ""))
+            self.assertIn('<option value="misans">MiSans（小米兰亭）</option>', reader_html)
+            self.assertIn('id="ai-translate-bar"', reader_html)
+            ver_id = self.archive.read_latest_article("101")[0].id
+
+            # Translate chapter in on_demand mode -> persisted == False
+            def fake_llm(profile, api_key, messages, *, max_tokens=None, stop_event=None):
+                user_msg = messages[1]["content"]
+                json_part = user_msg.split("【待译段落 JSON", 1)[1].split("\n", 1)[1]
+                batch = json.loads(json_part)
+                return json.dumps({"translations": {k: f"译:{v}" for k, v in batch.items()}}, ensure_ascii=False), "stop"
+
+            with patch.object(ao3_translate, "call_llm", side_effect=fake_llm):
+                st, _, tr_body = req_raw(
+                    "/api/translate/chapter",
+                    json.dumps({
+                        "proof": proof, "wid": "101", "vid": ver_id,
+                        "chapter_index": 0, "include_front_matter": True,
+                    }).encode(),
+                    {"Content-Type": "application/json", "X-Requested-With": "fetch"},
+                )
+            self.assertEqual(st, 200)
+            tr_json = json.loads(tr_body)
+            self.assertFalse(tr_json["persisted"])
+            self.assertTrue(tr_json["chapter"]["body"])
+
+            # Explicit save button in on_demand mode
+            st, _, save_body = req_raw(
+                "/api/translate/save",
+                json.dumps({
+                    "proof": proof, "wid": "101", "vid": ver_id,
+                    "target_lang": "简体中文",
+                    "body": {"meta": tr_json["meta"], "chapters": {"0": tr_json["chapter"]}},
+                }).encode(),
+                {"Content-Type": "application/json", "X-Requested-With": "fetch"},
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(save_body)["ok"])
+
+            # Export translated & bilingual markdown
+            st, _, md_bi = req_raw(f"/works/101/versions/{ver_id}/md?bilingual=1")
+            self.assertEqual(st, 200)
+            self.assertIn("> 译:", md_bi)
+
+            # Delete saved translation
+            st, _, del_body = req_raw(
+                "/api/translate/delete",
+                json.dumps({"proof": proof, "wid": "101", "vid": ver_id, "target_lang": "简体中文"}).encode(),
+                {"Content-Type": "application/json", "X-Requested-With": "fetch"},
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(del_body)["deleted"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2)
+
+    def test_full_text_body_and_translation_search_and_migration(self):
+        from ao3_web import overview_html, parse_ao3_filters
+
+        reader, _ = self.archive.reader("", visit=True)
+        art1 = read_work_page(work_page(body="这是正文独有的星辰暗号，还有 UniqueBodyTokenABC 在里面。"))
+        art1.fields["作者"] = ("AuthorOne",)
+        art2 = read_work_page(work_page(body="第二篇只写普通内容。"))
+        art2.fields["作者"] = ("AuthorTwo",)
+        self.archive.save_capture("301", {
+            "title": "标题甲", "author": "AuthorOne", "rating": "General Audiences",
+            "fandoms": ["Star Trek"], "freeforms": ["Slow Burn", "Fluff"], "language": "English",
+            "chapters": "1/1", "words": 1000, "downloaded_at": "2026-12-01T10:00:00",
+        }, art1, {})
+        self.archive.save_capture("302", {
+            "title": "标题乙", "author": "AuthorTwo", "rating": "Mature",
+            "fandoms": ["Star Trek"], "freeforms": ["Slow Burn"], "language": "中文",
+            "chapters": "1/1", "words": 1200, "downloaded_at": "2026-12-02T10:00:00",
+        }, art2, {})
+        ver1 = self.archive.read_latest_article("301")[0]
+        self.archive.save_translation(
+            ver1.document_digest,
+            "简体中文",
+            {
+                "meta": {"title": "译名甲"},
+                "chapters": {"0": {"title": "第一章", "body": {"0": "这一段包含译文正文独享词 TransSecretWord。"}}},
+            },
+        )
+        reader, _ = self.archive.reader(reader["id"], visit=True)
+
+        # Body match (Chinese + English) under default scope="all"
+        html_body_hit = overview_html(self.archive, reader, "all", "星辰暗号 UniqueBodyTokenABC", "event")
+        self.assertIn("标题甲", html_body_hit)
+        self.assertNotIn("标题乙", html_body_hit)
+        self.assertIn("card-match-snippet", html_body_hit)
+        self.assertIn("<mark>星辰暗号</mark>", html_body_hit)
+
+        # Cross-field query (author in metadata + token in body)
+        html_cross = overview_html(self.archive, reader, "all", "AuthorOne UniqueBodyTokenABC", "event")
+        self.assertIn("标题甲", html_cross)
+
+        # scope=meta skips body-only hits
+        html_meta_only = overview_html(
+            self.archive, reader, "all", "UniqueBodyTokenABC", "event",
+            ao3_filters=parse_ao3_filters({"scope": ["meta"]}),
+        )
+        self.assertNotIn("标题甲", html_meta_only)
+
+        # scope=body skips title-only hits, matches body-only hits
+        html_body_only_title = overview_html(
+            self.archive, reader, "all", "标题乙", "event",
+            ao3_filters=parse_ao3_filters({"scope": ["body"]}),
+        )
+        self.assertIn("没有匹配的作品。", html_body_only_title)
+        self.assertNotIn("/works/302/", html_body_only_title)
+
+        # Translation chapter body search + removal after delete_translation
+        html_tr_body = overview_html(self.archive, reader, "all", "TransSecretWord", "event")
+        self.assertIn("标题甲", html_tr_body)
+        self.assertIn("译文正文命中", html_tr_body)
+        self.assertIn("<mark>TransSecretWord</mark>", html_tr_body)
+
+        self.assertTrue(self.archive.delete_translation(ver1.document_digest, "简体中文"))
+        html_after_del = overview_html(self.archive, reader, "all", "TransSecretWord", "event")
+        self.assertNotIn("标题甲", html_after_del)
+
+        # Upgrade migration & backfill from v5 (empty/missing search tables) -> v6
+        with self.archive.write() as db:
+            db.execute("DROP TABLE document_search_texts")
+            db.execute("DROP TABLE translation_search_texts")
+            db.execute("PRAGMA user_version=5")
+        self.archive.initialize()
+        with self.archive.connect(readonly=True) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
+        html_reindexed = overview_html(self.archive, reader, "all", "UniqueBodyTokenABC", "event")
+        self.assertIn("标题甲", html_reindexed)
+
+    def test_ao3_include_and_semantics_and_tag_suggest_api(self):
+        import http.cookiejar
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        from ao3_web import overview_html, parse_ao3_filters, serve
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        reader, _ = self.archive.reader("", visit=True)
+        art_a = read_work_page(work_page(body="Body A", tags=("Slow Burn", "Fluff"), single=True, count="1/1"))
+        art_a.fields["分级"] = ("Mature",)
+        art_a.fields["原作"] = ("Sherlock (TV)",)
+        art_b = read_work_page(work_page(body="Body B", tags=("Slow Burn",), single=True, count="1/1"))
+        art_b.fields["分级"] = ("Explicit",)
+        art_b.fields["原作"] = ("Sherlock (TV)",)
+        self.archive.save_capture("401", {
+            "title": "作品A", "author": "A", "rating": "Mature",
+            "fandoms": ["Sherlock (TV)"], "freeforms": ["Slow Burn", "Fluff"],
+            "bookmark_tags": ["MyShelfFav"], "language": "English",
+            "chapters": "1/1", "words": 500, "downloaded_at": "2026-12-01T10:00:00",
+        }, art_a, {})
+        self.archive.save_capture("402", {
+            "title": "作品B", "author": "B", "rating": "Explicit",
+            "fandoms": ["Sherlock (TV)"], "freeforms": ["Slow Burn"],
+            "bookmark_tags": [], "language": "中文",
+            "chapters": "1/1", "words": 500, "downloaded_at": "2026-12-02T10:00:00",
+        }, art_b, {})
+        reader, _ = self.archive.reader(reader["id"], visit=True)
+
+        # Include freeform uses AND semantics (must contain BOTH Slow Burn and Fluff)
+        af_and = parse_ao3_filters({"inc_freeform": ["Slow Burn", "Fluff"]})
+        html_and = overview_html(self.archive, reader, "all", "", "event", ao3_filters=af_and)
+        self.assertIn("作品A", html_and)
+        self.assertNotIn("作品B", html_and)
+
+        # Include rating & language remain OR semantics
+        af_or = parse_ao3_filters({"inc_rating": ["Mature", "Explicit"], "inc_language": ["English", "中文"]})
+        html_or = overview_html(self.archive, reader, "all", "", "event", ao3_filters=af_or)
+        self.assertIn("作品A", html_or)
+        self.assertIn("作品B", html_or)
+
+        # Token picker markup & split active chips
+        af_chips = parse_ao3_filters({"inc_tags": ["Slow Burn, MyShelfFav"]})
+        html_chips = overview_html(self.archive, reader, "all", "", "event", ao3_filters=af_chips)
+        self.assertIn('data-tag-picker="inc_tags"', html_chips)
+        self.assertIn('data-tag-picker="exc_tags"', html_chips)
+        self.assertIn("包含标签 · <strong>Slow Burn</strong>", html_chips)
+        self.assertIn("包含标签 · <strong>MyShelfFav</strong>", html_chips)
+
+        # HTTP /api/tags/suggest endpoint
+        setup_token = self.archive.ensure_setup_token()
+        server_box = {}
+        bound = threading.Event()
+        thread = threading.Thread(
+            target=serve,
+            args=(self.archive, "127.0.0.1", 0),
+            kwargs={"on_bind": lambda srv: (server_box.setdefault("srv", srv), bound.set())},
+            daemon=True,
+        )
+        thread.start()
+        self.assertTrue(bound.wait(3))
+        srv = server_box["srv"]
+        base = f"http://127.0.0.1:{srv.server_port}"
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), NoRedirect())
+
+        def req_raw(path, data=None):
+            req = urllib.request.Request(base + path, data=data, method="POST" if data is not None else "GET")
+            try:
+                with opener.open(req, timeout=5) as resp:
+                    return resp.status, resp.read().decode("utf-8")
+            except urllib.error.HTTPError as exc:
+                try:
+                    return exc.code, exc.read().decode("utf-8")
+                finally:
+                    exc.close()
+
+        try:
+            _, setup_html_body = req_raw("/setup")
+            setup_proof = setup_html_body.split('name="proof" value="', 1)[1].split('"', 1)[0]
+            req_raw("/setup", urllib.parse.urlencode({
+                "proof": setup_proof, "setup_token": setup_token,
+                "web_password": "password123", "web_password_confirm": "password123",
+            }).encode())
+
+            st, body = req_raw("/api/tags/suggest?q=slow&limit=10")
+            self.assertEqual(st, 200)
+            items = json.loads(body)["items"]
+            self.assertTrue(any(it["tag"] == "Slow Burn" and it["count"] == 2 for it in items))
+
+            # Bookmark tag is included in suggestions & excluded when already selected
+            st, body_bm = req_raw("/api/tags/suggest?q=shelf&limit=10")
+            self.assertEqual(st, 200)
+            bm_items = json.loads(body_bm)["items"]
+            self.assertTrue(any(it["tag"] == "MyShelfFav" and it["group"] == "书签标签" for it in bm_items))
+
+            st, body_exc = req_raw("/api/tags/suggest?q=shelf&exclude=MyShelfFav")
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(body_exc)["items"], [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2)
+
+
 if __name__ == "__main__":
     unittest.main()

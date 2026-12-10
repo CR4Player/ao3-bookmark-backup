@@ -144,6 +144,76 @@ def reading_html(nodes: Fragment) -> str:
     return "".join(result)
 
 
+def _has_nested_block(nodes: Fragment) -> bool:
+    return any(isinstance(child, dict) and child["tag"] in BLOCKS for child in nodes)
+
+
+def _walk_reading_blocks(nodes: Fragment, prefix: str, texts: list[str] | None = None) -> str:
+    counter = len(texts) if texts is not None else 0
+    local_texts = texts if texts is not None else []
+
+    def render(fragment: Fragment) -> str:
+        nonlocal counter
+        out: list[str] = []
+        inline_buf: list[Node] = []
+
+        def flush_inline() -> None:
+            nonlocal counter
+            if not inline_buf:
+                return
+            plain = " ".join(paragraphs(inline_buf)).strip()
+            inner = reading_html(inline_buf)
+            inline_buf.clear()
+            if plain:
+                tkey = f"{prefix}.{counter}"
+                counter += 1
+                local_texts.append(plain)
+                out.append(f'<p class="tblock-wrap" data-tkey="{escape(tkey)}">{inner}</p>')
+            else:
+                out.append(inner)
+
+        for node in fragment:
+            if isinstance(node, str) or node["tag"] not in BLOCKS:
+                inline_buf.append(node)
+                continue
+            flush_inline()
+            tag = node["tag"]
+            anchor = f' id="{escape(node["id"])}"' if node.get("id") else ""
+            if tag == "hr":
+                out.append(f"<hr{anchor}>")
+                continue
+            if tag in {"div", "blockquote", "ul", "ol"} and _has_nested_block(node["children"]):
+                start = f' start="{int(node["start"])}"' if tag == "ol" and "start" in node else ""
+                inner = render(node["children"])
+                out.append(f"<{tag}{anchor}{start}>{inner}</{tag}>")
+                continue
+            plain = " ".join(paragraphs([node])).strip()
+            inner = reading_html(node["children"])
+            if plain:
+                tkey = f"{prefix}.{counter}"
+                counter += 1
+                local_texts.append(plain)
+                out.append(f'<{tag}{anchor} data-tkey="{escape(tkey)}">{inner}</{tag}>')
+            else:
+                out.append(f"<{tag}{anchor}>{inner}</{tag}>")
+        flush_inline()
+        return "".join(out)
+
+    return render(nodes)
+
+
+def fragment_blocks(nodes: Fragment) -> list[str]:
+    """Extract ordered paragraph/block strings matching reading_blocks_html indices 1:1."""
+    texts: list[str] = []
+    _walk_reading_blocks(nodes, "b", texts)
+    return texts
+
+
+def reading_blocks_html(nodes: Fragment, prefix: str) -> str:
+    """Render HTML with deterministic data-tkey attributes aligned 1:1 with fragment_blocks."""
+    return _walk_reading_blocks(nodes, prefix, [])
+
+
 def markdown_text(value: str) -> str:
     return re.sub(r"([\\`*_{}\[\]<>|~#])", r"\\\1", value)
 

@@ -5,12 +5,14 @@ const sizeKey = 'ao3-reader-size';
 const widthKey = 'ao3-reader-width';
 const densityKey = 'ao3-reader-density';
 const sidebarKey = 'ao3-reader-sidebar';
+const motionKey = 'ao3-reader-motion';
 const themes = ['system', 'day', 'sage', 'lavender', 'sepia', 'crimson', 'night', 'dusk', 'midnight'];
-const fonts = ['sans', 'wenkai', 'serif', 'kaiti', 'system'];
+const fonts = ['sans', 'wenkai', 'misans', 'serif', 'kaiti', 'system'];
 const sizes = ['small', 'medium', 'large', 'xlarge'];
 const widths = ['narrow', 'medium', 'wide'];
 const densities = ['compact', 'cozy'];
 const sidebars = ['open', 'collapsed'];
+const motions = ['full', 'reduced'];
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
 
 function readPref(key, allowed, fallback) {
@@ -37,6 +39,7 @@ let fontSize = readPref(sizeKey, sizes, 'medium');
 let pageWidth = readPref(widthKey, widths, 'medium');
 let listDensity = readPref(densityKey, densities, 'compact');
 let readerSidebar = readPref(sidebarKey, sidebars, 'open');
+let motionPref = readPref(motionKey, motions, 'full');
 
 function applyPrefs() {
   const preferred = systemTheme.matches ? 'night' : 'day';
@@ -46,6 +49,7 @@ function applyPrefs() {
   document.documentElement.dataset.readerWidth = pageWidth;
   document.documentElement.dataset.readerDensity = listDensity;
   document.documentElement.dataset.readerSidebar = readerSidebar;
+  document.documentElement.dataset.readerMotion = motionPref;
 }
 
 function switchThemeInstant() {
@@ -205,11 +209,22 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
   const searchInput = document.querySelector('.search input[type="search"]');
+  const ao3FilterQ = document.querySelector('#ao3-filter-q');
+  const searchScope = document.querySelector('#search-scope');
+  const ao3FilterScope = document.querySelector('#ao3-filter-scope');
   if (searchInput && searchInput.form) {
     const initialQuery = searchInput.value;
     searchInput.addEventListener('search', () => {
       if (searchInput.value !== initialQuery) searchInput.form.submit();
     });
+    if (ao3FilterQ) {
+      searchInput.addEventListener('input', () => { ao3FilterQ.value = searchInput.value; });
+      ao3FilterQ.addEventListener('input', () => { searchInput.value = ao3FilterQ.value; });
+    }
+  }
+  if (searchScope && ao3FilterScope) {
+    searchScope.addEventListener('change', () => { ao3FilterScope.value = searchScope.value; });
+    ao3FilterScope.addEventListener('change', () => { searchScope.value = ao3FilterScope.value; });
   }
 
   // Download dropdown menus: keep only one open and close on outside click / Escape / pick.
@@ -840,5 +855,966 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     });
     window.addEventListener('resize', closePopover);
+  }
+
+  // Settings mirrors & reader quick eye-care pills.
+  const themeSelectTop = document.querySelector('#reader-theme');
+  const eyePills = Array.from(document.querySelectorAll('[data-eye-theme]'));
+  const syncEyePills = () => {
+    const effective = document.documentElement.dataset.readerTheme;
+    for (const pill of eyePills) {
+      pill.classList.toggle('is-active', pill.dataset.eyeTheme === effective);
+    }
+  };
+  for (const pill of eyePills) {
+    pill.addEventListener('click', () => {
+      theme = pill.dataset.eyeTheme || 'day';
+      savePref(themeKey, theme);
+      switchThemeInstant();
+      if (themeSelectTop) themeSelectTop.value = theme;
+      syncEyePills();
+    });
+  }
+  if (themeSelectTop) {
+    themeSelectTop.addEventListener('change', syncEyePills);
+  }
+  syncEyePills();
+
+  const themeMirror = document.querySelector('#settings-theme-mirror');
+  if (themeMirror) {
+    themeMirror.value = theme;
+    themeMirror.addEventListener('change', () => {
+      theme = themeMirror.value;
+      savePref(themeKey, theme);
+      switchThemeInstant();
+      if (themeSelectTop) themeSelectTop.value = theme;
+    });
+  }
+  const fontMirror = document.querySelector('#settings-font-mirror');
+  if (fontMirror) {
+    fontMirror.value = fontFamily;
+    fontMirror.addEventListener('change', () => {
+      if (fonts.includes(fontMirror.value)) {
+        fontFamily = fontMirror.value;
+        savePref(fontKey, fontFamily);
+        applyPrefs();
+      }
+    });
+  }
+  const motionMirror = document.querySelector('#settings-motion-pref');
+  if (motionMirror) {
+    motionMirror.value = motionPref;
+    motionMirror.addEventListener('change', () => {
+      if (motions.includes(motionMirror.value)) {
+        motionPref = motionMirror.value;
+        savePref(motionKey, motionPref);
+        applyPrefs();
+      }
+    });
+  }
+
+  // Mobile AO3 filter drawer.
+  const filterSidebar = document.querySelector('#ao3-filter-sidebar');
+  const filterOpenBtn = document.querySelector('#ao3-filter-open');
+  const filterCloseBtn = document.querySelector('#ao3-filter-close');
+  const filterBackdrop = document.querySelector('#ao3-filter-backdrop');
+  if (filterSidebar && filterOpenBtn && filterBackdrop) {
+    const setFilterDrawer = open => {
+      filterSidebar.classList.toggle('is-open', open);
+      filterBackdrop.hidden = !open;
+      filterOpenBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (open && filterCloseBtn) filterCloseBtn.focus();
+      if (!open) filterOpenBtn.focus();
+    };
+    filterOpenBtn.addEventListener('click', () => setFilterDrawer(true));
+    if (filterCloseBtn) filterCloseBtn.addEventListener('click', () => setFilterDrawer(false));
+    filterBackdrop.addEventListener('click', () => setFilterDrawer(false));
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && filterSidebar.classList.contains('is-open')) {
+        setFilterDrawer(false);
+      }
+    });
+  }
+
+  // AO3-style incremental multi-tag token/chip picker (inc_tags / exc_tags).
+  const tagPickers = Array.from(document.querySelectorAll('[data-tag-picker]'));
+  if (tagPickers.length) {
+    const splitTags = raw => String(raw || '').split(/[,，\n]+/).map(s => s.trim()).filter(Boolean);
+    const pickerCommitHooks = [];
+
+    for (const picker of tagPickers) {
+      const chipsWrap = picker.querySelector('[data-tag-chips]');
+      const inputEl = picker.querySelector('.ao3-tag-input');
+      const hiddenEl = picker.querySelector('[data-tag-hidden]');
+      const dropdownEl = picker.querySelector('.ao3-tag-dropdown');
+      if (!chipsWrap || !inputEl || !hiddenEl || !dropdownEl) continue;
+
+      let selected = splitTags(hiddenEl.value);
+      let currentItems = [];
+      let activeIdx = -1;
+      let timerId = 0;
+      let reqSeq = 0;
+
+      const syncHidden = () => {
+        hiddenEl.value = selected.join(', ');
+      };
+
+      const renderChips = () => {
+        chipsWrap.replaceChildren();
+        for (const tag of selected) {
+          const chip = document.createElement('span');
+          chip.className = 'ao3-tag-chip';
+          chip.dataset.tagValue = tag;
+          const label = document.createElement('span');
+          label.textContent = tag;
+          const rmBtn = document.createElement('button');
+          rmBtn.type = 'button';
+          rmBtn.className = 'ao3-tag-chip-rm';
+          rmBtn.setAttribute('aria-label', `移除标签 ${tag}`);
+          rmBtn.textContent = '×';
+          rmBtn.addEventListener('click', () => {
+            selected = selected.filter(item => item.toLowerCase() !== tag.toLowerCase());
+            syncHidden();
+            renderChips();
+            if (!dropdownEl.hidden) fetchSuggestions(inputEl.value.trim());
+          });
+          chip.append(label, rmBtn);
+          chipsWrap.appendChild(chip);
+        }
+      };
+
+      const addTag = rawTag => {
+        const clean = String(rawTag || '').trim();
+        if (!clean) return false;
+        const cf = clean.toLowerCase();
+        if (!selected.some(t => t.toLowerCase() === cf)) {
+          selected.push(clean);
+          syncHidden();
+          renderChips();
+        }
+        return true;
+      };
+
+      const closeDropdown = () => {
+        dropdownEl.hidden = true;
+        dropdownEl.replaceChildren();
+        currentItems = [];
+        activeIdx = -1;
+        inputEl.setAttribute('aria-expanded', 'false');
+      };
+
+      const appendHighlightedText = (parent, text, query) => {
+        if (!query) {
+          parent.textContent = text;
+          return;
+        }
+        const idx = text.toLowerCase().indexOf(query.toLowerCase());
+        if (idx < 0) {
+          parent.textContent = text;
+          return;
+        }
+        if (idx > 0) parent.appendChild(document.createTextNode(text.slice(0, idx)));
+        const mark = document.createElement('mark');
+        mark.textContent = text.slice(idx, idx + query.length);
+        parent.appendChild(mark);
+        const rest = text.slice(idx + query.length);
+        if (rest) parent.appendChild(document.createTextNode(rest));
+      };
+
+      const setActiveIndex = nextIdx => {
+        activeIdx = nextIdx;
+        const opts = dropdownEl.querySelectorAll('.ao3-tag-option');
+        opts.forEach((opt, i) => {
+          opt.classList.toggle('is-active', i === activeIdx);
+          opt.setAttribute('aria-selected', i === activeIdx ? 'true' : 'false');
+        });
+      };
+
+      const renderDropdown = (items, query) => {
+        currentItems = Array.isArray(items) ? items : [];
+        activeIdx = -1;
+        dropdownEl.replaceChildren();
+        if (!currentItems.length) {
+          if (query) {
+            const emptyLi = document.createElement('li');
+            emptyLi.className = 'ao3-tag-empty';
+            emptyLi.textContent = `无已存匹配，按回车可直接添加 “${query}”`;
+            dropdownEl.appendChild(emptyLi);
+            dropdownEl.hidden = false;
+            inputEl.setAttribute('aria-expanded', 'true');
+          } else {
+            closeDropdown();
+          }
+          return;
+        }
+        currentItems.forEach((item, idx) => {
+          const li = document.createElement('li');
+          li.className = 'ao3-tag-option';
+          li.setAttribute('role', 'option');
+          li.setAttribute('aria-selected', 'false');
+
+          const nameSpan = document.createElement('span');
+          nameSpan.className = 'ao3-tag-name';
+          appendHighlightedText(nameSpan, String(item.tag || ''), query);
+
+          const metaSpan = document.createElement('span');
+          metaSpan.className = 'ao3-tag-meta';
+          if (item.group) {
+            const grp = document.createElement('span');
+            grp.className = 'ao3-tag-group';
+            grp.textContent = String(item.group);
+            metaSpan.appendChild(grp);
+          }
+          const cnt = document.createElement('span');
+          cnt.className = 'ao3-tag-count';
+          cnt.textContent = `(${Number(item.count || 0)})`;
+          metaSpan.appendChild(cnt);
+
+          li.append(nameSpan, metaSpan);
+          li.addEventListener('mouseenter', () => setActiveIndex(idx));
+          li.addEventListener('mousedown', event => {
+            event.preventDefault();
+            addTag(item.tag);
+            inputEl.value = '';
+            fetchSuggestions('');
+            inputEl.focus();
+          });
+          dropdownEl.appendChild(li);
+        });
+        dropdownEl.hidden = false;
+        inputEl.setAttribute('aria-expanded', 'true');
+      };
+
+      const fetchSuggestions = async query => {
+        const mySeq = ++reqSeq;
+        const url = `/api/tags/suggest?q=${encodeURIComponent(query)}&exclude=${encodeURIComponent(selected.join(','))}&limit=20`;
+        try {
+          const res = await fetch(url, { headers: { 'X-Requested-With': 'fetch' } });
+          if (!res.ok || mySeq !== reqSeq) return;
+          const data = await res.json();
+          if (mySeq !== reqSeq) return;
+          if (document.activeElement === inputEl) {
+            renderDropdown(data.items || [], query);
+          }
+        } catch (_err) {
+          // Keep UI functional even if network request aborts.
+        }
+      };
+
+      const scheduleFetch = query => {
+        window.clearTimeout(timerId);
+        timerId = window.setTimeout(() => fetchSuggestions(query), 120);
+      };
+
+      const commitRawInput = () => {
+        const parts = splitTags(inputEl.value);
+        let added = false;
+        for (const p of parts) {
+          if (addTag(p)) added = true;
+        }
+        if (added) inputEl.value = '';
+        return added;
+      };
+      pickerCommitHooks.push(commitRawInput);
+
+      inputEl.addEventListener('focus', () => {
+        fetchSuggestions(inputEl.value.trim());
+      });
+
+      inputEl.addEventListener('input', () => {
+        const raw = inputEl.value;
+        if (raw.includes(',') || raw.includes('，')) {
+          const chunks = raw.split(/[,，]/);
+          const tail = chunks.pop() || '';
+          for (const ch of chunks) addTag(ch);
+          inputEl.value = tail.trimStart();
+        }
+        scheduleFetch(inputEl.value.trim());
+      });
+
+      inputEl.addEventListener('keydown', event => {
+        if (event.key === 'ArrowDown' && !dropdownEl.hidden && currentItems.length) {
+          event.preventDefault();
+          setActiveIndex((activeIdx + 1) % currentItems.length);
+          return;
+        }
+        if (event.key === 'ArrowUp' && !dropdownEl.hidden && currentItems.length) {
+          event.preventDefault();
+          setActiveIndex(activeIdx <= 0 ? currentItems.length - 1 : activeIdx - 1);
+          return;
+        }
+        if (event.key === 'Enter') {
+          if (activeIdx >= 0 && currentItems[activeIdx]) {
+            event.preventDefault();
+            addTag(currentItems[activeIdx].tag);
+            inputEl.value = '';
+            fetchSuggestions('');
+            return;
+          }
+          if (inputEl.value.trim()) {
+            event.preventDefault();
+            commitRawInput();
+            fetchSuggestions('');
+          }
+          return;
+        }
+        if (event.key === 'Backspace' && !inputEl.value && selected.length) {
+          selected.pop();
+          syncHidden();
+          renderChips();
+          if (!dropdownEl.hidden) fetchSuggestions('');
+          return;
+        }
+        if (event.key === 'Escape' && !dropdownEl.hidden) {
+          event.preventDefault();
+          event.stopPropagation();
+          closeDropdown();
+        }
+      });
+
+      inputEl.addEventListener('blur', () => {
+        window.setTimeout(() => {
+          if (!picker.contains(document.activeElement)) closeDropdown();
+        }, 120);
+      });
+
+      renderChips();
+      syncHidden();
+    }
+
+    document.addEventListener('click', event => {
+      for (const picker of tagPickers) {
+        if (!picker.contains(event.target)) {
+          const dd = picker.querySelector('.ao3-tag-dropdown');
+          const inp = picker.querySelector('.ao3-tag-input');
+          if (dd) dd.hidden = true;
+          if (inp) inp.setAttribute('aria-expanded', 'false');
+        }
+      }
+    });
+
+    const ao3Form = document.querySelector('#ao3-filter-form');
+    if (ao3Form) {
+      ao3Form.addEventListener('submit', () => {
+        for (const commitFn of pickerCommitHooks) commitFn();
+      });
+    }
+  }
+
+  // Log console level filtering.
+  const logPreEl = document.querySelector('#backup-log');
+  const logBtns = Array.from(document.querySelectorAll('.log-level-btn'));
+  if (logPreEl && logBtns.length) {
+    logPreEl.dataset.rawLog = logPreEl.textContent || '';
+    let activeLogLevel = 'ALL';
+    const applyLogFilter = () => {
+      const raw = logPreEl.dataset.rawLog ?? logPreEl.textContent ?? '';
+      if (activeLogLevel === 'ALL') {
+        logPreEl.textContent = raw;
+        return;
+      }
+      const lines = raw.split(/\r?\n/);
+      const filtered = lines.filter(line => {
+        if (activeLogLevel === 'WARNING') return line.includes('WARNING') || line.includes('WARN');
+        return line.includes(activeLogLevel);
+      });
+      logPreEl.textContent = filtered.length ? filtered.join('\n') : `（暂无 ${activeLogLevel} 级别日志）`;
+    };
+    for (const btn of logBtns) {
+      btn.addEventListener('click', () => {
+        activeLogLevel = btn.dataset.logLevel || 'ALL';
+        for (const b of logBtns) b.classList.toggle('is-active', b === btn);
+        applyLogFilter();
+      });
+    }
+    logPreEl.addEventListener('ao3:log-updated', applyLogFilter);
+  }
+
+  // Multi-profile AI translation settings manager.
+  const aiRoot = document.querySelector('#ai-settings-root');
+  if (aiRoot) {
+    const proofVal = aiRoot.dataset.proof || '';
+    const presets = JSON.parse(aiRoot.dataset.aiPresets || '{}');
+    const defaultPrompt = aiRoot.dataset.aiDefaultPrompt || '';
+    let state = JSON.parse(aiRoot.dataset.aiConfig || '{}');
+    if (!Array.isArray(state.profiles)) state.profiles = [];
+    if (!state.profiles.length) {
+      state.profiles.push({
+        id: 'default_openai',
+        name: '默认配置',
+        protocol: 'openai_compatible',
+        base_url: 'https://api.openai.com/v1',
+        has_api_key: false,
+        model: 'gpt-4o-mini',
+        temperature: 0.3,
+        top_p: null,
+        max_tokens: 4096,
+        timeout: 120,
+        chunk_chars: 2800,
+        context_paragraphs: 3,
+        system_prompt: '',
+        glossary_notes: '',
+        extra_headers: '',
+        extra_body: '',
+      });
+      state.active_profile_id = 'default_openai';
+    }
+    let editingId = state.active_profile_id || state.profiles[0].id;
+    const rawKeys = {};
+    const clearKeys = {};
+
+    const $ = id => document.getElementById(id);
+    const listEl = $('ai-profiles-list');
+    const feedbackEl = $('ai-settings-feedback');
+
+    const showFeedback = (msg, tone = 'is-info') => {
+      if (!feedbackEl) return;
+      feedbackEl.hidden = !msg;
+      feedbackEl.textContent = msg || '';
+      feedbackEl.className = `notice ${tone}`;
+    };
+
+    const currentProfile = () => state.profiles.find(p => p.id === editingId) || state.profiles[0];
+
+    const saveEditorToMemory = () => {
+      const p = currentProfile();
+      if (!p) return;
+      p.name = ($('ai-prof-name').value || '').trim() || '未命名服务商';
+      p.protocol = $('ai-prof-protocol').value || 'openai_compatible';
+      p.base_url = ($('ai-prof-url').value || '').trim();
+      p.model = ($('ai-prof-model').value || '').trim();
+      p.temperature = Number($('ai-prof-temp').value) || 0.3;
+      const tp = $('ai-prof-topp').value.trim();
+      p.top_p = tp === '' ? null : Number(tp);
+      p.max_tokens = parseInt($('ai-prof-maxtok').value, 10) || 4096;
+      p.chunk_chars = parseInt($('ai-prof-chunk').value, 10) || 2800;
+      p.context_paragraphs = parseInt($('ai-prof-ctx').value, 10);
+      if (Number.isNaN(p.context_paragraphs)) p.context_paragraphs = 3;
+      p.timeout = parseInt($('ai-prof-timeout').value, 10) || 120;
+      p.system_prompt = $('ai-prof-prompt').value || '';
+      p.glossary_notes = $('ai-prof-glossary').value || '';
+      p.extra_headers = $('ai-prof-headers').value || '';
+      p.extra_body = $('ai-prof-body').value || '';
+      const keyVal = ($('ai-prof-apikey').value || '').trim();
+      if (keyVal) rawKeys[p.id] = keyVal;
+      else delete rawKeys[p.id];
+      clearKeys[p.id] = Boolean($('ai-prof-clear-key').checked);
+    };
+
+    const loadEditorFromProfile = () => {
+      const p = currentProfile();
+      if (!p) return;
+      $('ai-preset-select').value = '';
+      $('ai-prof-name').value = p.name || '';
+      $('ai-prof-protocol').value = p.protocol || 'openai_compatible';
+      $('ai-prof-url').value = p.base_url || '';
+      $('ai-prof-model').value = p.model || '';
+      $('ai-prof-temp').value = p.temperature ?? 0.3;
+      $('ai-prof-topp').value = p.top_p ?? '';
+      $('ai-prof-maxtok').value = p.max_tokens ?? 4096;
+      $('ai-prof-chunk').value = p.chunk_chars ?? 2800;
+      $('ai-prof-ctx').value = p.context_paragraphs ?? 3;
+      $('ai-prof-timeout').value = p.timeout ?? 120;
+      $('ai-prof-prompt').value = p.system_prompt || '';
+      $('ai-prof-glossary').value = p.glossary_notes || '';
+      $('ai-prof-headers').value = p.extra_headers || '';
+      $('ai-prof-body').value = p.extra_body || '';
+      $('ai-prof-apikey').value = rawKeys[p.id] || '';
+      $('ai-prof-clear-key').checked = Boolean(clearKeys[p.id]);
+      $('ai-prof-key-hint').textContent = p.has_api_key
+        ? '已加密保存 API Key（留空沿用原密钥，输入新值则覆盖）。'
+        : '未设置密钥（输入后将在服务端 Fernet 加密存储）。';
+    };
+
+    const renderProfiles = () => {
+      listEl.innerHTML = '';
+      for (const p of state.profiles) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ai-prof-item' + (p.id === editingId ? ' is-editing' : '');
+        const isActive = p.id === state.active_profile_id;
+
+        const top = document.createElement('div');
+        top.className = 'ai-prof-item-top';
+        const title = document.createElement('strong');
+        title.textContent = p.name || '未命名';
+        top.appendChild(title);
+        if (isActive) {
+          const badge = document.createElement('span');
+          badge.className = 'ai-prof-badge';
+          badge.textContent = '当前生效';
+          top.appendChild(badge);
+        } else {
+          const useLink = document.createElement('span');
+          useLink.className = 'text-link';
+          useLink.textContent = '设为生效';
+          useLink.style.fontSize = '11.5px';
+          useLink.addEventListener('click', ev => {
+            ev.stopPropagation();
+            saveEditorToMemory();
+            state.active_profile_id = p.id;
+            editingId = p.id;
+            renderProfiles();
+            loadEditorFromProfile();
+          });
+          top.appendChild(useLink);
+        }
+        const meta = document.createElement('span');
+        meta.className = 'ai-prof-meta';
+        meta.textContent = `${p.model || '未填模型'} · ${p.protocol}`;
+        btn.appendChild(top);
+        btn.appendChild(meta);
+        btn.addEventListener('click', () => {
+          saveEditorToMemory();
+          editingId = p.id;
+          renderProfiles();
+          loadEditorFromProfile();
+        });
+        listEl.appendChild(btn);
+      }
+    };
+
+    const newId = () => 'p_' + Math.random().toString(36).slice(2, 10);
+
+    $('ai-prof-add').addEventListener('click', () => {
+      saveEditorToMemory();
+      const id = newId();
+      state.profiles.push({
+        id, name: `自定义配置 ${state.profiles.length + 1}`,
+        protocol: 'openai_compatible', base_url: 'https://api.openai.com/v1',
+        has_api_key: false, model: '', temperature: 0.3, top_p: null,
+        max_tokens: 4096, timeout: 120, chunk_chars: 2800, context_paragraphs: 3,
+        system_prompt: '', glossary_notes: '', extra_headers: '', extra_body: '',
+      });
+      editingId = id;
+      renderProfiles();
+      loadEditorFromProfile();
+    });
+
+    $('ai-prof-clone').addEventListener('click', () => {
+      saveEditorToMemory();
+      const cur = currentProfile();
+      if (!cur) return;
+      const id = newId();
+      state.profiles.push({ ...cur, id, name: `${cur.name} 副本`, has_api_key: false });
+      editingId = id;
+      renderProfiles();
+      loadEditorFromProfile();
+    });
+
+    $('ai-prof-del').addEventListener('click', () => {
+      if (state.profiles.length <= 1) {
+        showFeedback('至少需保留一套服务商配置。', 'is-warn');
+        return;
+      }
+      state.profiles = state.profiles.filter(p => p.id !== editingId);
+      delete rawKeys[editingId];
+      delete clearKeys[editingId];
+      editingId = state.profiles[0].id;
+      if (!state.profiles.some(p => p.id === state.active_profile_id)) {
+        state.active_profile_id = editingId;
+      }
+      renderProfiles();
+      loadEditorFromProfile();
+    });
+
+    $('ai-preset-select').addEventListener('change', () => {
+      const key = $('ai-preset-select').value;
+      const preset = presets[key];
+      if (!preset) return;
+      $('ai-prof-protocol').value = preset.protocol || 'openai_compatible';
+      $('ai-prof-url').value = preset.base_url || '';
+      if (preset.model) $('ai-prof-model').value = preset.model;
+      if (!$('ai-prof-name').value || $('ai-prof-name').value.startsWith('自定义配置') || $('ai-prof-name').value === '默认配置') {
+        $('ai-prof-name').value = preset.label || '服务商';
+      }
+      saveEditorToMemory();
+      renderProfiles();
+    });
+
+    $('ai-key-eye').addEventListener('click', () => {
+      const inp = $('ai-prof-apikey');
+      const isPw = inp.type === 'password';
+      inp.type = isPw ? 'text' : 'password';
+      $('ai-key-eye').textContent = isPw ? '隐藏' : '显示';
+    });
+
+    $('ai-reset-prompt-btn').addEventListener('click', () => {
+      $('ai-prof-prompt').value = defaultPrompt;
+    });
+
+    const buildProfilePayload = p => ({
+      ...p,
+      raw_api_key: rawKeys[p.id] || '',
+      clear_api_key: Boolean(clearKeys[p.id]),
+    });
+
+    $('ai-fetch-models-btn').addEventListener('click', async () => {
+      saveEditorToMemory();
+      const btn = $('ai-fetch-models-btn');
+      btn.disabled = true;
+      showFeedback('正在拉取可用模型列表…', 'is-info');
+      try {
+        const res = await fetch('/api/ai/models', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+          body: JSON.stringify({ proof: proofVal, profile: buildProfilePayload(currentProfile()) }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || '拉取模型失败');
+        const dl = $('ai-models-datalist');
+        dl.innerHTML = '';
+        for (const m of (data.models || [])) {
+          const opt = document.createElement('option');
+          opt.value = m;
+          dl.appendChild(opt);
+        }
+        showFeedback(`已获取 ${(data.models || []).length} 个模型，可在模型输入框下拉选择。`, 'is-ok');
+      } catch (err) {
+        showFeedback(`拉取模型失败：${err.message}`, 'is-error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $('ai-test-btn').addEventListener('click', async () => {
+      saveEditorToMemory();
+      const btn = $('ai-test-btn');
+      btn.disabled = true;
+      showFeedback('正在测试连接与模型响应…', 'is-info');
+      try {
+        const res = await fetch('/api/ai/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+          body: JSON.stringify({ proof: proofVal, profile: buildProfilePayload(currentProfile()) }),
+        });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || '测试失败');
+        showFeedback(`连接成功（耗时 ${data.latency_ms} ms）：${data.reply || 'OK'}`, 'is-ok');
+      } catch (err) {
+        showFeedback(`连接测试失败：${err.message}`, 'is-error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $('ai-save-btn').addEventListener('click', async () => {
+      saveEditorToMemory();
+      const btn = $('ai-save-btn');
+      btn.disabled = true;
+      showFeedback('正在保存 AI 翻译配置…', 'is-info');
+      const modeRadio = aiRoot.querySelector('input[name="ai_mode"]:checked');
+      const payload = {
+        proof: proofVal,
+        enabled: $('ai-enabled').checked,
+        mode: modeRadio ? modeRadio.value : 'on_demand',
+        target_lang: ($('ai-target-lang').value || '简体中文').trim(),
+        max_work_words: parseInt($('ai-max-words').value, 10) || 0,
+        skip_same_language: $('ai-skip-same').checked,
+        translate_metadata: $('ai-tr-meta').checked,
+        translate_history_only: $('ai-tr-hist').checked,
+        active_profile_id: state.active_profile_id,
+        profiles: state.profiles.map(buildProfilePayload),
+      };
+      try {
+        const res = await fetch('/api/ai/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || '保存失败');
+        state = data.settings;
+        for (const k of Object.keys(rawKeys)) delete rawKeys[k];
+        for (const k of Object.keys(clearKeys)) delete clearKeys[k];
+        if (!state.profiles.some(p => p.id === editingId) && state.profiles.length) {
+          editingId = state.profiles[0].id;
+        }
+        renderProfiles();
+        loadEditorFromProfile();
+        showFeedback('AI 翻译配置已保存（API Key 已加密存储）。', 'is-ok');
+      } catch (err) {
+        showFeedback(`保存失败：${err.message}`, 'is-error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    renderProfiles();
+    loadEditorFromProfile();
+  }
+
+  // Reader AI translation controller.
+  const trBar = document.querySelector('#ai-translate-bar');
+  const articleRoot = document.querySelector('#reader-article-root');
+  if (trBar && articleRoot) {
+    const wid = trBar.dataset.wid;
+    const vid = trBar.dataset.vid;
+    const proofVal = trBar.dataset.proof || '';
+    const totalChapters = parseInt(trBar.dataset.totalChapters || '1', 10) || 1;
+    let aiMode = trBar.dataset.mode || 'on_demand';
+    let targetLang = trBar.dataset.targetLang || '简体中文';
+    let providerInfo = '';
+    let hasUnsaved = false;
+    let currentView = 'original';
+    let abortCtrl = null;
+    let translationState = { meta: {}, chapters: {} };
+
+    const statusEl = document.querySelector('#ai-tr-status');
+    const progressEl = document.querySelector('#ai-tr-progress');
+    const chBtn = document.querySelector('#ai-tr-chapter-btn');
+    const allBtn = document.querySelector('#ai-tr-all-btn');
+    const stopBtn = document.querySelector('#ai-tr-stop-btn');
+    const saveBtn = document.querySelector('#ai-tr-save-btn');
+    const delBtn = document.querySelector('#ai-tr-delete-btn');
+    const exportsEl = document.querySelector('#ai-tr-exports');
+    const glossaryEl = document.querySelector('#ai-tr-glossary');
+    const viewBtns = Array.from(trBar.querySelectorAll('[data-tr-view]'));
+
+    const setView = mode => {
+      currentView = mode;
+      articleRoot.dataset.trView = mode;
+      for (const b of viewBtns) b.classList.toggle('is-active', b.dataset.trView === mode);
+    };
+    for (const b of viewBtns) {
+      b.addEventListener('click', () => setView(b.dataset.trView || 'original'));
+    }
+
+    const applyBlockTranslation = (tkey, translatedText) => {
+      if (!translatedText) return;
+      const el = articleRoot.querySelector(`[data-tkey="${tkey}"]`);
+      if (!el) return;
+      let origSpan = el.querySelector(':scope > .tr-orig');
+      let trSpan = el.querySelector(':scope > .tr-text');
+      if (!origSpan) {
+        origSpan = document.createElement('span');
+        origSpan.className = 'tr-orig';
+        while (el.firstChild) origSpan.appendChild(el.firstChild);
+        el.appendChild(origSpan);
+      }
+      if (!trSpan) {
+        trSpan = document.createElement('span');
+        trSpan.className = 'tr-text';
+        el.appendChild(trSpan);
+      }
+      trSpan.textContent = translatedText;
+      el.classList.add('tr-has-translation');
+    };
+
+    const clearAllRenderedTranslations = () => {
+      for (const el of articleRoot.querySelectorAll('.tr-has-translation')) {
+        el.classList.remove('tr-has-translation');
+        const trSpan = el.querySelector(':scope > .tr-text');
+        if (trSpan) trSpan.textContent = '';
+      }
+    };
+
+    const renderTranslationState = () => {
+      const meta = translationState.meta || {};
+      if (meta.title) applyBlockTranslation('meta.title', meta.title);
+      for (const sec of ['summary', 'start_notes', 'end_notes']) {
+        const list = meta[sec] || [];
+        list.forEach((txt, idx) => applyBlockTranslation(`meta.${sec}.${idx}`, txt));
+      }
+      const chs = translationState.chapters || {};
+      for (const [idxStr, ch] of Object.entries(chs)) {
+        if (!ch) continue;
+        if (ch.title) applyBlockTranslation(`ch.${idxStr}.title`, ch.title);
+        for (const sec of ['summary', 'start_notes', 'body', 'end_notes']) {
+          const arr = ch[sec] || [];
+          arr.forEach((txt, bIdx) => applyBlockTranslation(`ch.${idxStr}.${sec}.${bIdx}`, txt));
+        }
+      }
+    };
+
+    const syncButtons = (busy = false) => {
+      if (chBtn) chBtn.disabled = busy;
+      if (allBtn) allBtn.disabled = busy;
+      if (stopBtn) stopBtn.hidden = !busy;
+      if (saveBtn) saveBtn.hidden = busy || !(hasUnsaved && aiMode === 'on_demand');
+    };
+
+    const detectCurrentChapterIndex = () => {
+      if (chapterEls.length <= 1) return 0;
+      let active = 0;
+      for (let i = 0; i < chapterEls.length; i += 1) {
+        if (chapterEls[i].getBoundingClientRect().top <= 180) active = i;
+        else break;
+      }
+      return active;
+    };
+
+    const translateChapterReq = async (chIdx, prevContext, includeFront, signal) => {
+      const res = await fetch('/api/translate/chapter', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+        signal,
+        body: JSON.stringify({
+          proof: proofVal,
+          wid,
+          vid,
+          chapter_index: chIdx,
+          include_front_matter: includeFront,
+          prev_context: prevContext,
+          glossary_notes: glossaryEl ? glossaryEl.value : '',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || `翻译请求失败 (${res.status})`);
+      if (data.meta && Object.keys(data.meta).length) {
+        translationState.meta = { ...(translationState.meta || {}), ...data.meta };
+      }
+      translationState.chapters[String(chIdx)] = data.chapter;
+      if (data.provider_info) providerInfo = data.provider_info;
+      if (data.target_lang) targetLang = data.target_lang;
+      renderTranslationState();
+      if (data.persisted) {
+        hasUnsaved = false;
+        if (delBtn) delBtn.hidden = false;
+        if (exportsEl) exportsEl.hidden = false;
+        if (statusEl) statusEl.textContent = `已存库（${targetLang}）`;
+      } else {
+        hasUnsaved = true;
+        if (statusEl) statusEl.textContent = `临时译文（${targetLang} · 未保存）`;
+      }
+      if (currentView === 'original') setView('bilingual');
+      return data.tail_context || [];
+    };
+
+    const runTranslation = async indices => {
+      if (abortCtrl) abortCtrl.abort();
+      abortCtrl = new AbortController();
+      syncButtons(true);
+      if (progressEl) {
+        progressEl.hidden = false;
+        progressEl.textContent = '准备开始 AI 翻译…';
+      }
+      let prevCtx = [];
+      try {
+        for (let i = 0; i < indices.length; i += 1) {
+          const chIdx = indices[i];
+          if (progressEl) {
+            progressEl.textContent = `正在翻译第 ${chIdx + 1} / ${totalChapters} 章…`;
+          }
+          const needFront = i === 0 && !Object.keys(translationState.meta || {}).length;
+          prevCtx = await translateChapterReq(chIdx, prevCtx, needFront, abortCtrl.signal);
+        }
+        if (progressEl) progressEl.textContent = '翻译完成。';
+      } catch (err) {
+        if (err.name === 'AbortError') {
+          if (progressEl) progressEl.textContent = '已停止翻译。';
+        } else if (progressEl) {
+          progressEl.textContent = `翻译中断：${err.message}`;
+        }
+      } finally {
+        abortCtrl = null;
+        syncButtons(false);
+      }
+    };
+
+    if (chBtn) {
+      chBtn.addEventListener('click', () => runTranslation([detectCurrentChapterIndex()]));
+    }
+    if (allBtn) {
+      allBtn.addEventListener('click', () => {
+        const all = Array.from({ length: totalChapters }, (_, i) => i);
+        runTranslation(all);
+      });
+    }
+    if (stopBtn) {
+      stopBtn.addEventListener('click', () => {
+        if (abortCtrl) abortCtrl.abort();
+      });
+    }
+    if (saveBtn) {
+      saveBtn.addEventListener('click', async () => {
+        saveBtn.disabled = true;
+        try {
+          const res = await fetch('/api/translate/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+            body: JSON.stringify({
+              proof: proofVal,
+              wid,
+              vid,
+              target_lang: targetLang,
+              provider_info: providerInfo,
+              body: translationState,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || '保存失败');
+          hasUnsaved = false;
+          if (delBtn) delBtn.hidden = false;
+          if (exportsEl) exportsEl.hidden = false;
+          if (statusEl) statusEl.textContent = `本地译文已保存（${targetLang}）`;
+          if (progressEl) {
+            progressEl.hidden = false;
+            progressEl.textContent = '译文已持久化保存到本地归档。';
+          }
+        } catch (err) {
+          if (progressEl) {
+            progressEl.hidden = false;
+            progressEl.textContent = `保存译文失败：${err.message}`;
+          }
+        } finally {
+          saveBtn.disabled = false;
+          syncButtons(false);
+        }
+      });
+    }
+    if (delBtn) {
+      delBtn.addEventListener('click', async () => {
+        delBtn.disabled = true;
+        try {
+          const res = await fetch('/api/translate/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+            body: JSON.stringify({ proof: proofVal, wid, vid, target_lang: targetLang }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || '清除失败');
+          translationState = { meta: {}, chapters: {} };
+          hasUnsaved = false;
+          clearAllRenderedTranslations();
+          setView('original');
+          delBtn.hidden = true;
+          if (exportsEl) exportsEl.hidden = true;
+          if (statusEl) statusEl.textContent = '已清除本地译文';
+        } catch (err) {
+          if (progressEl) {
+            progressEl.hidden = false;
+            progressEl.textContent = `清除译文失败：${err.message}`;
+          }
+        } finally {
+          delBtn.disabled = false;
+          syncButtons(false);
+        }
+      });
+    }
+
+    // Load saved translation (if any) on page open.
+    fetch(`/api/translate/work/${wid}/${vid}`, { headers: { 'X-Requested-With': 'fetch' } })
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (!data) return;
+        if (data.settings) {
+          aiMode = data.settings.mode || aiMode;
+          targetLang = data.settings.target_lang || targetLang;
+        }
+        if (data.translation && data.translation.body) {
+          translationState = {
+            meta: data.translation.body.meta || {},
+            chapters: data.translation.body.chapters || {},
+          };
+          providerInfo = data.translation.provider_info || '';
+          targetLang = data.translation.target_lang || targetLang;
+          renderTranslationState();
+          if (delBtn) delBtn.hidden = false;
+          if (exportsEl) exportsEl.hidden = false;
+          setView('bilingual');
+        }
+      })
+      .catch(() => {});
   }
 });

@@ -21,11 +21,109 @@ from uuid import uuid4
 from ao3_db import (
     ANCHOR_MODES, AO3_AUTH_MODES, BACKUP_ACTIONS, CREDENTIAL_KEY_FILE,
     DOWNLOAD_FORMATS, HISTORY_MODES, INTERVAL_UNITS, PBKDF2_ITERATIONS,
-    SCHEDULE_MODES, SETUP_ALPHABET, SETUP_TOKEN_FILE, UNIT_SECONDS,
-    VISIT_WINDOW_SECONDS, WEEKDAY_LABELS, WORK_SOURCES, ArchiveFile, Database,
-    Version, encode, parse_hhmm, timestamp, work_sources,
+    SCHEDULE_MODES, SETUP_ALPHABET, SETUP_TOKEN_FILE, TRANSLATION_MODES,
+    TRANSLATION_PROTOCOLS, UNIT_SECONDS, VISIT_WINDOW_SECONDS, WEEKDAY_LABELS,
+    WORK_SOURCES, ArchiveFile, Database, Version, encode, parse_hhmm,
+    timestamp, work_sources,
 )
+from ao3_content import paragraphs
 from ao3_diff import Export, WORK_FIELDS, read_export
+
+
+def _extract_article_body_text(article: Export) -> str:
+    parts: list[str] = []
+    for key in ("作品简介", "作品首注", "作品尾注"):
+        nodes = article.sections.get(key)
+        if nodes:
+            for p in paragraphs(nodes):
+                cleaned = " ".join(p.split())
+                if cleaned:
+                    parts.append(cleaned)
+    for chapter in article.chapters:
+        if chapter.title:
+            cleaned = " ".join(chapter.title.split())
+            if cleaned:
+                parts.append(cleaned)
+        for nodes in (chapter.summary, chapter.start_notes, chapter.body, chapter.end_notes):
+            if nodes:
+                for p in paragraphs(nodes):
+                    cleaned = " ".join(p.split())
+                    if cleaned:
+                        parts.append(cleaned)
+    return "\n".join(parts)
+
+
+def _extract_translation_body_text(body: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if not isinstance(body, dict):
+        return ""
+
+    def _num_key(k: Any) -> tuple[int, str]:
+        ks = str(k)
+        return (0, f"{int(ks):09d}") if ks.isdigit() else (1, ks)
+
+    def _collect(val: Any) -> None:
+        if isinstance(val, str):
+            cleaned = " ".join(val.split())
+            if cleaned:
+                parts.append(cleaned)
+        elif isinstance(val, list):
+            for item in val:
+                _collect(item)
+        elif isinstance(val, dict):
+            for k in sorted(val, key=_num_key):
+                _collect(val[k])
+
+    meta = body.get("meta")
+    if isinstance(meta, dict):
+        for key in ("title", "summary", "notes", "end_notes"):
+            _collect(meta.get(key))
+    chapters = body.get("chapters")
+    ch_items: list[Any] = []
+    if isinstance(chapters, dict):
+        ch_items = [chapters[k] for k in sorted(chapters, key=_num_key)]
+    elif isinstance(chapters, list):
+        ch_items = chapters
+    for ch in ch_items:
+        if not isinstance(ch, dict):
+            continue
+        for key in ("title", "summary", "start_notes", "body", "end_notes"):
+            _collect(ch.get(key))
+    return "\n".join(parts)
+
+
+def _make_snippet(text: str, words: list[str], *, radius: int = 55) -> str:
+    if not text or not words:
+        return ""
+    best_pos: int | None = None
+    best_len = 0
+    for w in words:
+        if not w:
+            continue
+        m = re.search(re.escape(w), text, re.IGNORECASE)
+        if m is not None and (best_pos is None or m.start() < best_pos):
+            best_pos = m.start()
+            best_len = m.end() - m.start()
+    if best_pos is None:
+        cf = text.casefold()
+        for w in words:
+            if not w:
+                continue
+            pos = cf.find(w)
+            if pos >= 0 and (best_pos is None or pos < best_pos):
+                best_pos = min(pos, len(text))
+                best_len = len(w)
+    if best_pos is None:
+        excerpt = " ".join(text[: radius * 2].split())
+        return excerpt + ("…" if len(text) > radius * 2 else "")
+    start = max(0, best_pos - radius)
+    end = min(len(text), best_pos + best_len + radius)
+    excerpt = " ".join(text[start:end].split())
+    if start > 0:
+        excerpt = "…" + excerpt
+    if end < len(text):
+        excerpt = excerpt + "…"
+    return excerpt
 
 
 def _fernet_class():
@@ -699,9 +797,35 @@ class ReaderStateRepo:
                     "formats": [],
                     "since_labels": [],
                     "unread_labels": [],
+                    "has_translation": False,
+                    "translated_text": "",
                 }
                 for r in rows
             }
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='translations'"
+            ).fetchone():
+                for row in db.execute(
+                    """SELECT w.id, t.status, t.body
+                       FROM works w
+                       JOIN versions v ON v.id = coalesce(
+                           (SELECT max(v2.id) FROM versions v2 WHERE v2.work_id=w.id AND v2.document_digest IS NOT NULL),
+                           w.latest_version
+                       )
+                       JOIN translations t ON t.document_digest = v.document_digest"""
+                ):
+                    work = works.get(row["id"])
+                    if work is not None:
+                        work["has_translation"] = True
+                        try:
+                            tbody = json.loads(row["body"] or "{}")
+                            meta_t = tbody.get("meta") or {}
+                            parts = [str(meta_t.get("title") or ""), str(meta_t.get("summary") or "")]
+                            txt = " ".join(p for p in parts if p).strip()
+                            if txt:
+                                work["translated_text"] = (work["translated_text"] + " " + txt).strip()
+                        except (ValueError, TypeError):
+                            pass
             for row in db.execute(
                 """
                 SELECT e.* FROM works w
@@ -788,6 +912,128 @@ class ReaderStateRepo:
             )
             return True
 
+    def search_body(self, work_needed_words: dict[str, list[str]]) -> dict[str, dict[str, str]]:
+        if not work_needed_words:
+            return {}
+        unique_words = sorted({w.casefold() for ws in work_needed_words.values() for w in ws if w})
+        if not unique_words:
+            return {}
+        ascii_or_caseless = all(w.isascii() or w.lower() == w.upper() for w in unique_words)
+        hits: dict[str, dict[str, str]] = {}
+        with self.db.connect(readonly=True) as db:
+            if not ascii_or_caseless:
+                db.create_function("ao3_cf", 1, lambda s: s.casefold() if s else "")
+                fn = "ao3_cf"
+            else:
+                fn = "lower"
+            conds = " OR ".join(f"(instr({fn}(orig_body), ?) > 0 OR instr({fn}(trans_body), ?) > 0)" for _ in unique_words)
+            params: list[str] = []
+            for w in unique_words:
+                q_arg = w.lower() if ascii_or_caseless else w
+                params.extend((q_arg, q_arg))
+            rows = db.execute(
+                f"""WITH work_texts AS (
+                        SELECT w.id,
+                               coalesce(ds.body_text, '') AS orig_body,
+                               coalesce((SELECT group_concat(ts.body_text, char(10))
+                                         FROM translation_search_texts ts
+                                         WHERE ts.document_digest = v.document_digest), '') AS trans_body
+                        FROM works w
+                        JOIN versions v ON v.id = (
+                            SELECT max(v2.id) FROM versions v2
+                            WHERE v2.work_id = w.id AND v2.document_digest IS NOT NULL
+                        )
+                        LEFT JOIN document_search_texts ds ON ds.digest = v.document_digest
+                    )
+                    SELECT id, orig_body, trans_body
+                    FROM work_texts
+                    WHERE {conds}""",
+                params,
+            )
+            for row in rows:
+                wid = row["id"]
+                needed = work_needed_words.get(wid)
+                if not needed:
+                    continue
+                orig_body = row["orig_body"] or ""
+                trans_body = row["trans_body"] or ""
+                orig_cf = orig_body.casefold() if orig_body else ""
+                trans_cf = trans_body.casefold() if trans_body else ""
+                combined_cf = f"{orig_cf}\n{trans_cf}"
+                if not all(w in combined_cf for w in needed):
+                    continue
+                if orig_cf and any(w in orig_cf for w in needed):
+                    source = "原文正文"
+                    snippet = _make_snippet(orig_body, needed)
+                else:
+                    source = "译文正文"
+                    snippet = _make_snippet(trans_body, needed)
+                hits[wid] = {"source": source, "snippet": snippet}
+        return hits
+
+    def tag_catalog(self) -> list[dict[str, Any]]:
+        group_keys = (
+            ("原作", "fandoms"),
+            ("关系标签", "relationships"),
+            ("角色标签", "characters"),
+            ("附加标签", "tags"),
+            ("分级", "ratings"),
+            ("警告", "warnings"),
+            ("分类", "categories"),
+        )
+        counts: dict[str, int] = {}
+        display_names: dict[str, str] = {}
+        primary_group: dict[str, str] = {}
+        with self.db.connect(readonly=True) as db:
+            rows = db.execute(
+                """SELECT w.record, json_extract(d.body, '$.fields') AS article_fields
+                   FROM works w
+                   LEFT JOIN versions v ON v.id = coalesce(
+                       (SELECT max(v2.id) FROM versions v2 WHERE v2.work_id=w.id AND v2.document_digest IS NOT NULL),
+                       w.latest_version
+                   )
+                   LEFT JOIN documents d ON d.digest = v.document_digest"""
+            )
+            for row in rows:
+                record = json.loads(row["record"])
+                fields_map = json.loads(row["article_fields"] or "{}")
+                seen_in_work: set[str] = set()
+                for label, rec_key in group_keys:
+                    raw_vals = fields_map.get(label) or record.get(rec_key) or ()
+                    if isinstance(raw_vals, str):
+                        raw_vals = [raw_vals]
+                    for val in raw_vals:
+                        name = str(val).strip()
+                        if not name:
+                            continue
+                        cf = name.casefold()
+                        if cf not in display_names:
+                            display_names[cf] = name
+                            primary_group[cf] = label
+                        if cf not in seen_in_work:
+                            seen_in_work.add(cf)
+                            counts[cf] = counts.get(cf, 0) + 1
+                bm_raw = record.get("bookmark_tags") or ()
+                if isinstance(bm_raw, str):
+                    bm_raw = [bm_raw]
+                for val in bm_raw:
+                    name = str(val).strip()
+                    if not name:
+                        continue
+                    cf = name.casefold()
+                    if cf not in display_names:
+                        display_names[cf] = name
+                        primary_group[cf] = "书签标签"
+                    if cf not in seen_in_work:
+                        seen_in_work.add(cf)
+                        counts[cf] = counts.get(cf, 0) + 1
+        catalog = [
+            {"tag": display_names[cf], "count": cnt, "group": primary_group[cf]}
+            for cf, cnt in counts.items()
+        ]
+        catalog.sort(key=lambda item: (-item["count"], item["tag"].casefold()))
+        return catalog
+
 
 class WorkArchiveRepo:
     """Repository managing works, versions, content-addressed blobs, documents, and events."""
@@ -824,7 +1070,60 @@ class WorkArchiveRepo:
         body = encode(data)
         digest = hashlib.sha256(body.encode()).hexdigest()
         db.execute("INSERT OR IGNORE INTO documents VALUES (?, ?)", (digest, body))
+        db.execute(
+            "INSERT OR IGNORE INTO document_search_texts (digest, body_text) VALUES (?, ?)",
+            (digest, _extract_article_body_text(article)),
+        )
         return digest
+
+    def sync_search_texts(self) -> None:
+        with self.db.connect(readonly=True) as db:
+            need_docs = bool(db.execute(
+                "SELECT 1 FROM documents d LEFT JOIN document_search_texts s ON s.digest=d.digest WHERE s.digest IS NULL LIMIT 1"
+            ).fetchone())
+            need_trans = bool(db.execute(
+                """SELECT 1 FROM translations t
+                   LEFT JOIN translation_search_texts s
+                     ON s.document_digest=t.document_digest AND s.target_lang=t.target_lang
+                   WHERE s.document_digest IS NULL LIMIT 1"""
+            ).fetchone())
+        if not need_docs and not need_trans:
+            return
+        with self.db.write() as db:
+            if need_docs:
+                missing_docs = db.execute(
+                    """SELECT d.digest, d.body FROM documents d
+                       LEFT JOIN document_search_texts s ON s.digest=d.digest
+                       WHERE s.digest IS NULL"""
+                ).fetchall()
+                for row in missing_docs:
+                    try:
+                        article = Export.from_dict(json.loads(row["body"]))
+                        text = _extract_article_body_text(article)
+                    except (ValueError, KeyError, TypeError):
+                        text = ""
+                    db.execute(
+                        "INSERT OR IGNORE INTO document_search_texts (digest, body_text) VALUES (?, ?)",
+                        (row["digest"], text),
+                    )
+            if need_trans:
+                missing_trans = db.execute(
+                    """SELECT t.document_digest, t.target_lang, t.body FROM translations t
+                       LEFT JOIN translation_search_texts s
+                         ON s.document_digest=t.document_digest AND s.target_lang=t.target_lang
+                       WHERE s.document_digest IS NULL"""
+                ).fetchall()
+                for row in missing_trans:
+                    try:
+                        tbody = json.loads(row["body"] or "{}")
+                        text = _extract_translation_body_text(tbody)
+                    except (ValueError, TypeError):
+                        text = ""
+                    db.execute(
+                        """INSERT OR IGNORE INTO translation_search_texts (document_digest, target_lang, body_text)
+                           VALUES (?, ?, ?)""",
+                        (row["document_digest"], row["target_lang"], text),
+                    )
 
     @staticmethod
     def _article(db: sqlite3.Connection, digest: str | None) -> Export | None:
@@ -1123,3 +1422,319 @@ class WorkArchiveRepo:
                 (wid, vid, ext),
             ).fetchone()
             return (row[0], row[1]) if row else None
+
+
+@dataclass(frozen=True)
+class TranslationProviderProfile:
+    id: str = ""
+    name: str = "默认配置"
+    protocol: str = "openai_compatible"
+    base_url: str = "https://api.openai.com/v1"
+    api_key_enc: str = ""
+    model: str = "gpt-4o-mini"
+    temperature: float = 0.3
+    top_p: float | None = None
+    max_tokens: int = 4096
+    timeout: int = 120
+    chunk_chars: int = 2800
+    context_paragraphs: int = 3
+    system_prompt: str = ""
+    glossary_notes: str = ""
+    extra_headers: str = ""
+    extra_body: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> TranslationProviderProfile:
+        if not data:
+            return cls(id=uuid4().hex[:12])
+        raw_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(data.get("id") or "").strip())[:32]
+        pid = raw_id or uuid4().hex[:12]
+        name = str(data.get("name") or "未命名服务商").strip()[:64] or "未命名服务商"
+        protocol = str(data.get("protocol") or "openai_compatible").strip()
+        if protocol not in TRANSLATION_PROTOCOLS:
+            protocol = "openai_compatible"
+        base_url = str(data.get("base_url") or "").strip()[:512]
+        api_key_enc = str(data.get("api_key_enc") or "").strip()
+        model = str(data.get("model") or "").strip()[:200]
+        try:
+            temperature = min(2.0, max(0.0, float(data.get("temperature", 0.3))))
+        except (TypeError, ValueError):
+            temperature = 0.3
+        raw_top_p = data.get("top_p")
+        top_p: float | None = None
+        if raw_top_p not in (None, "", "null"):
+            try:
+                top_p = min(1.0, max(0.0, float(raw_top_p)))
+            except (TypeError, ValueError):
+                top_p = None
+        try:
+            max_tokens = min(65536, max(256, int(data.get("max_tokens", 4096))))
+        except (TypeError, ValueError):
+            max_tokens = 4096
+        try:
+            timeout = min(600, max(10, int(data.get("timeout", 120))))
+        except (TypeError, ValueError):
+            timeout = 120
+        try:
+            chunk_chars = min(16000, max(400, int(data.get("chunk_chars", 2800))))
+        except (TypeError, ValueError):
+            chunk_chars = 2800
+        try:
+            context_paragraphs = min(8, max(0, int(data.get("context_paragraphs", 3))))
+        except (TypeError, ValueError):
+            context_paragraphs = 3
+        system_prompt = str(data.get("system_prompt") or "").strip()[:8000]
+        glossary_notes = str(data.get("glossary_notes") or "").strip()[:8000]
+        extra_headers = str(data.get("extra_headers") or "").strip()[:4000]
+        extra_body = str(data.get("extra_body") or "").strip()[:4000]
+        return cls(
+            id=pid, name=name, protocol=protocol, base_url=base_url,
+            api_key_enc=api_key_enc, model=model, temperature=temperature,
+            top_p=top_p, max_tokens=max_tokens, timeout=timeout,
+            chunk_chars=chunk_chars, context_paragraphs=context_paragraphs,
+            system_prompt=system_prompt, glossary_notes=glossary_notes,
+            extra_headers=extra_headers, extra_body=extra_body,
+        )
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "protocol": self.protocol,
+            "base_url": self.base_url,
+            "has_api_key": bool(self.api_key_enc),
+            "model": self.model,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "max_tokens": self.max_tokens,
+            "timeout": self.timeout,
+            "chunk_chars": self.chunk_chars,
+            "context_paragraphs": self.context_paragraphs,
+            "system_prompt": self.system_prompt,
+            "glossary_notes": self.glossary_notes,
+            "extra_headers": self.extra_headers,
+            "extra_body": self.extra_body,
+        }
+
+
+@dataclass(frozen=True)
+class TranslationSettings:
+    enabled: bool = False
+    mode: str = "on_demand"
+    target_lang: str = "简体中文"
+    skip_same_language: bool = True
+    translate_metadata: bool = True
+    translate_history_only: bool = False
+    max_work_words: int = 0
+    active_profile_id: str = ""
+    profiles: tuple[TranslationProviderProfile, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> TranslationSettings:
+        if not data:
+            return cls()
+        enabled = bool(data.get("enabled", False))
+        mode = str(data.get("mode") or "on_demand").strip()
+        if mode not in TRANSLATION_MODES:
+            mode = "on_demand"
+        target_lang = str(data.get("target_lang") or "简体中文").strip()[:40] or "简体中文"
+        skip_same_language = bool(data.get("skip_same_language", True))
+        translate_metadata = bool(data.get("translate_metadata", True))
+        translate_history_only = bool(data.get("translate_history_only", False))
+        try:
+            max_work_words = max(0, int(data.get("max_work_words", 0)))
+        except (TypeError, ValueError):
+            max_work_words = 0
+        raw_profiles = data.get("profiles")
+        profiles_list: list[TranslationProviderProfile] = []
+        seen_ids: set[str] = set()
+        if isinstance(raw_profiles, (list, tuple)):
+            for item in raw_profiles:
+                if not isinstance(item, dict):
+                    continue
+                prof = TranslationProviderProfile.from_dict(item)
+                if prof.id in seen_ids:
+                    prof = replace(prof, id=uuid4().hex[:12])
+                seen_ids.add(prof.id)
+                profiles_list.append(prof)
+        active_id = str(data.get("active_profile_id") or "").strip()
+        if profiles_list and not any(p.id == active_id for p in profiles_list):
+            active_id = profiles_list[0].id
+        elif not profiles_list:
+            active_id = ""
+        return cls(
+            enabled=enabled,
+            mode=mode,
+            target_lang=target_lang,
+            skip_same_language=skip_same_language,
+            translate_metadata=translate_metadata,
+            translate_history_only=translate_history_only,
+            max_work_words=max_work_words,
+            active_profile_id=active_id,
+            profiles=tuple(profiles_list),
+        )
+
+    def active_profile(self) -> TranslationProviderProfile | None:
+        for p in self.profiles:
+            if p.id == self.active_profile_id:
+                return p
+        return self.profiles[0] if self.profiles else None
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "mode": self.mode,
+            "target_lang": self.target_lang,
+            "skip_same_language": self.skip_same_language,
+            "translate_metadata": self.translate_metadata,
+            "translate_history_only": self.translate_history_only,
+            "max_work_words": self.max_work_words,
+            "active_profile_id": self.active_profile_id,
+            "profiles": [p.to_public_dict() for p in self.profiles],
+        }
+
+
+class TranslationRepo:
+    """Repository managing encrypted AI translation profiles and stored translations."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    def settings(self) -> TranslationSettings:
+        with self.db.connect(readonly=True) as db:
+            saved = self.db.get_setting(db, "ai_translation_settings")
+            return TranslationSettings.from_dict(saved)
+
+    def save_settings(
+        self,
+        settings: TranslationSettings,
+        *,
+        raw_api_keys: dict[str, str] | None = None,
+        clear_api_keys: set[str] | None = None,
+    ) -> TranslationSettings:
+        prev = self.settings()
+        prev_map = {p.id: p for p in prev.profiles}
+        raw_keys = raw_api_keys or {}
+        clear_keys = clear_api_keys or set()
+        fernet = None
+        updated_profiles: list[TranslationProviderProfile] = []
+        for prof in settings.profiles:
+            enc = prof.api_key_enc
+            if prof.id in clear_keys:
+                enc = ""
+            elif prof.id in raw_keys and raw_keys[prof.id]:
+                if fernet is None:
+                    fernet = _credential_fernet(self.db.root, create=True)
+                enc = fernet.encrypt(raw_keys[prof.id].encode("utf-8")).decode("ascii")
+            elif not enc and prof.id in prev_map:
+                enc = prev_map[prof.id].api_key_enc
+            updated_profiles.append(replace(prof, api_key_enc=enc))
+
+        active_id = settings.active_profile_id
+        if updated_profiles and not any(p.id == active_id for p in updated_profiles):
+            active_id = updated_profiles[0].id
+        elif not updated_profiles:
+            active_id = ""
+        final_settings = replace(settings, active_profile_id=active_id, profiles=tuple(updated_profiles))
+        payload = {
+            **{k: v for k, v in asdict(final_settings).items() if k != "profiles"},
+            "profiles": [asdict(p) for p in final_settings.profiles],
+        }
+        with self.db.write() as db:
+            self.db.set_setting(db, "ai_translation_settings", payload)
+        return final_settings
+
+    def decrypted_api_key(self, profile: TranslationProviderProfile) -> str:
+        if not profile.api_key_enc:
+            return ""
+        fernet = _credential_fernet(self.db.root, create=False)
+        if fernet is None:
+            raise RuntimeError("找不到凭据密钥文件 .credentials.key，无法解密 AI API Key")
+        from cryptography.fernet import InvalidToken
+
+        try:
+            return fernet.decrypt(profile.api_key_enc.encode("ascii")).decode("utf-8")
+        except InvalidToken as exc:
+            raise RuntimeError("AI API Key 解密失败，请检查 .credentials.key 或 AO3_MASTER_KEY") from exc
+
+    def get_translation(self, document_digest: str, target_lang: str) -> dict[str, Any] | None:
+        if not document_digest or not target_lang:
+            return None
+        with self.db.connect(readonly=True) as db:
+            row = db.execute(
+                "SELECT * FROM translations WHERE document_digest=? AND target_lang=?",
+                (document_digest, target_lang),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "document_digest": row["document_digest"],
+                "target_lang": row["target_lang"],
+                "provider_info": row["provider_info"],
+                "status": row["status"],
+                "body": json.loads(row["body"]),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+
+    def list_translations_for_digest(self, document_digest: str) -> list[dict[str, Any]]:
+        if not document_digest:
+            return []
+        with self.db.connect(readonly=True) as db:
+            rows = db.execute(
+                """SELECT target_lang, provider_info, status, created_at, updated_at
+                   FROM translations WHERE document_digest=? ORDER BY updated_at DESC""",
+                (document_digest,),
+            )
+            return [dict(r) for r in rows]
+
+    def save_translation(
+        self,
+        document_digest: str,
+        target_lang: str,
+        body: dict[str, Any],
+        *,
+        provider_info: str = "",
+        status: str = "complete",
+    ) -> None:
+        if not document_digest or not target_lang:
+            raise ValueError("缺少文档指纹或目标语言")
+        now = timestamp()
+        encoded = encode(body)
+        search_text = _extract_translation_body_text(body)
+        with self.db.write() as db:
+            db.execute(
+                """INSERT INTO translations (document_digest, target_lang, provider_info, status, body, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(document_digest, target_lang) DO UPDATE SET
+                     provider_info=excluded.provider_info,
+                     status=excluded.status,
+                     body=excluded.body,
+                     updated_at=excluded.updated_at""",
+                (document_digest, target_lang, provider_info[:200], status, encoded, now, now),
+            )
+            db.execute(
+                """INSERT INTO translation_search_texts (document_digest, target_lang, body_text)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(document_digest, target_lang) DO UPDATE SET
+                     body_text=excluded.body_text""",
+                (document_digest, target_lang, search_text),
+            )
+
+    def delete_translation(self, document_digest: str, target_lang: str) -> bool:
+        if not document_digest or not target_lang:
+            return False
+        with self.db.write() as db:
+            db.execute(
+                "DELETE FROM translation_search_texts WHERE document_digest=? AND target_lang=?",
+                (document_digest, target_lang),
+            )
+            cur = db.execute(
+                "DELETE FROM translations WHERE document_digest=? AND target_lang=?",
+                (document_digest, target_lang),
+            )
+            return cur.rowcount > 0
+
+    def translated_digests(self) -> set[str]:
+        with self.db.connect(readonly=True) as db:
+            return {r[0] for r in db.execute("SELECT DISTINCT document_digest FROM translations")}

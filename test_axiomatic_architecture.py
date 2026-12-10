@@ -40,6 +40,7 @@ LAYER_ORDER = [
     "ao3_diff",
     "ao3_repos",
     "ao3_store",
+    "ao3_translate",
     "ao3_legacy",
     "ao3_scraper",
     "ao3_web",

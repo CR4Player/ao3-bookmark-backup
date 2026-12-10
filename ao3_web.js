@@ -19,10 +19,17 @@ async function refreshBackupStatus() {
     }
     for (const key of fields) {
       const field = document.querySelector(`#backup-${key}`);
-      if (field && key in status && status[key] !== field.textContent) {
-        const atEnd = field.scrollHeight - field.scrollTop - field.clientHeight < 12;
+      if (!field || !(key in status)) continue;
+      if (key === 'log') {
+        if (status.log !== field.dataset.rawLog) {
+          const atEnd = field.scrollHeight - field.scrollTop - field.clientHeight < 12;
+          field.dataset.rawLog = status.log;
+          field.textContent = status.log;
+          field.dispatchEvent(new CustomEvent('ao3:log-updated'));
+          if (atEnd) field.scrollTop = field.scrollHeight;
+        }
+      } else if (status[key] !== field.textContent) {
         field.textContent = status[key];
-        if (key === 'log' && atEnd) field.scrollTop = field.scrollHeight;
       }
     }
     if (refreshHint && status.previous && status.previous !== initialPrevious) {

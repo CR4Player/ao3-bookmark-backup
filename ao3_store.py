@@ -14,15 +14,17 @@ from ao3_db import (
     ANCHOR_MODES, AO3_AUTH_MODES, BACKUP_ACTIONS, BACKUP_LOG, BACKUP_RUNS,
     CREDENTIAL_KEY_FILE, DATABASE_NAME, DOWNLOAD_FORMATS, HISTORY_MODES,
     INTERVAL_UNITS, NON_NOTIFY_EVENT_KINDS, PBKDF2_ITERATIONS, REVISION_NAME,
-    SCHEDULE_MODES, SCHEMA, SETUP_ALPHABET, SETUP_TOKEN_FILE, UNIT_SECONDS,
-    VISIT_WINDOW_SECONDS, WEEKDAY_LABELS, WORK_SOURCES, ArchiveFile, Database,
-    ImportResult, Version, encode, missing_attachments, parse_duration,
-    parse_hhmm, timestamp, work_files, work_sources,
+    SCHEDULE_MODES, SCHEMA, SETUP_ALPHABET, SETUP_TOKEN_FILE, TRANSLATION_MODES,
+    TRANSLATION_PROTOCOLS, UNIT_SECONDS, VISIT_WINDOW_SECONDS, WEEKDAY_LABELS,
+    WORK_SOURCES, ArchiveFile, Database, ImportResult, Version, encode,
+    missing_attachments, parse_duration, parse_hhmm, timestamp, work_files,
+    work_sources,
 )
 from ao3_diff import Difference, Export, WORK_FIELDS, compare_snapshots, field_differences, read_export
 from ao3_http import clear_cookies_file
 from ao3_repos import (
     AuthCredentialRepo, BackupSettings, ReaderStateRepo, SchedulerQueueRepo,
+    TranslationProviderProfile, TranslationRepo, TranslationSettings,
     WorkArchiveRepo, _credential_fernet, _fernet_class, _hash_password,
     _open_private_exclusive, compute_next_runs, resolve_interval_display,
     resolve_schedule, schedule_label, snapshot,
@@ -30,7 +32,7 @@ from ao3_repos import (
 
 
 class Archive:
-    """Backward-compatible facade composing four orthogonal domain repositories."""
+    """Backward-compatible facade composing orthogonal domain repositories."""
 
     def __init__(self, directory: Path) -> None:
         self.db = Database(directory)
@@ -40,6 +42,7 @@ class Archive:
         self.auth = AuthCredentialRepo(self.db, clock=clock)
         self.scheduler = SchedulerQueueRepo(self.db, clock=clock)
         self.readers = ReaderStateRepo(self.db, clock=clock)
+        self.translations = TranslationRepo(self.db)
 
     @property
     def root(self) -> Path:
@@ -53,6 +56,7 @@ class Archive:
 
     def initialize(self) -> None:
         self.db.initialize(migrate_v1_articles=self.works.migrate_v1_articles)
+        self.works.sync_search_texts()
 
     def _migrate_articles(self, db: sqlite3.Connection) -> None:
         self.works.migrate_v1_articles(db)
@@ -269,6 +273,52 @@ class Archive:
 
     def mark_read(self, rid: str, wid: str, seq: int) -> bool:
         return self.readers.mark_read(rid, wid, seq)
+
+    def search_body(self, work_needed_words: dict[str, list[str]]) -> dict[str, dict[str, str]]:
+        return self.readers.search_body(work_needed_words)
+
+    def tag_catalog(self) -> list[dict[str, Any]]:
+        return self.readers.tag_catalog()
+
+    # -- AI translation settings & artifacts ------------------------------
+    def translation_settings(self) -> TranslationSettings:
+        return self.translations.settings()
+
+    def save_translation_settings(
+        self,
+        settings: TranslationSettings,
+        *,
+        raw_api_keys: dict[str, str] | None = None,
+        clear_api_keys: set[str] | None = None,
+    ) -> TranslationSettings:
+        return self.translations.save_settings(
+            settings, raw_api_keys=raw_api_keys, clear_api_keys=clear_api_keys,
+        )
+
+    def decrypted_translation_api_key(self, profile: TranslationProviderProfile) -> str:
+        return self.translations.decrypted_api_key(profile)
+
+    def get_translation(self, document_digest: str, target_lang: str) -> dict[str, Any] | None:
+        return self.translations.get_translation(document_digest, target_lang)
+
+    def list_translations(self, document_digest: str) -> list[dict[str, Any]]:
+        return self.translations.list_translations_for_digest(document_digest)
+
+    def save_translation(
+        self,
+        document_digest: str,
+        target_lang: str,
+        body: dict[str, Any],
+        *,
+        provider_info: str = "",
+        status: str = "complete",
+    ) -> None:
+        self.translations.save_translation(
+            document_digest, target_lang, body, provider_info=provider_info, status=status,
+        )
+
+    def delete_translation(self, document_digest: str, target_lang: str) -> bool:
+        return self.translations.delete_translation(document_digest, target_lang)
 
     # -- Online DB snapshot backup ----------------------------------------
     def backup(self, target: Path) -> None:

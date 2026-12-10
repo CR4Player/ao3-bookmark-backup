@@ -30,6 +30,8 @@ AO3_AUTH_MODES = ("public", "encrypted", "cookie")
 HISTORY_MODES = ("metadata", "full")
 WORK_SOURCES = ("bookmark", "history")
 NON_NOTIFY_EVENT_KINDS = ("file", "history")
+TRANSLATION_MODES = ("on_demand", "on_capture")
+TRANSLATION_PROTOCOLS = ("openai_compatible", "anthropic", "gemini")
 SETUP_TOKEN_FILE = ".setup_token"
 CREDENTIAL_KEY_FILE = ".credentials.key"
 SETUP_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -101,6 +103,36 @@ CREATE TABLE backup_runs (
     started_at TEXT,
     finished_at TEXT,
     summary TEXT NOT NULL DEFAULT ''
+)
+"""
+
+TRANSLATIONS_TABLE = """
+CREATE TABLE IF NOT EXISTS translations (
+    document_digest TEXT NOT NULL REFERENCES documents(digest),
+    target_lang TEXT NOT NULL,
+    provider_info TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'complete',
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (document_digest, target_lang)
+)
+"""
+
+DOCUMENT_SEARCH_TABLE = """
+CREATE TABLE IF NOT EXISTS document_search_texts (
+    digest TEXT PRIMARY KEY REFERENCES documents(digest),
+    body_text TEXT NOT NULL
+)
+"""
+
+TRANSLATION_SEARCH_TABLE = """
+CREATE TABLE IF NOT EXISTS translation_search_texts (
+    document_digest TEXT NOT NULL,
+    target_lang TEXT NOT NULL,
+    body_text TEXT NOT NULL,
+    PRIMARY KEY (document_digest, target_lang),
+    FOREIGN KEY (document_digest, target_lang) REFERENCES translations(document_digest, target_lang) ON DELETE CASCADE
 )
 """
 
@@ -219,7 +251,7 @@ class Database:
             db.execute("PRAGMA journal_mode = WAL")
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4):
+            if version not in (0, 1, 2, 3, 4, 5, 6):
                 raise ValueError(f"数据库结构版本 {version} 需要更新版的程序")
             if version == 0:
                 for statement in SCHEMA.strip().rstrip(";").split(";"):
@@ -235,7 +267,12 @@ class Database:
                     db.execute("ALTER TABLE versions ADD COLUMN parse_error TEXT")
             if version < 4:
                 db.execute(BACKUP_RUNS)
-                db.execute("PRAGMA user_version=4")
+            if version < 5:
+                db.execute(TRANSLATIONS_TABLE)
+            if version < 6:
+                db.execute(DOCUMENT_SEARCH_TABLE)
+                db.execute(TRANSLATION_SEARCH_TABLE)
+                db.execute("PRAGMA user_version=6")
 
     @staticmethod
     def get_setting(db: sqlite3.Connection, key: str) -> Any:

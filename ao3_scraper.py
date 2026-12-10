@@ -48,6 +48,7 @@ from ao3_store import (
     work_files,
     work_sources,
 )
+import ao3_translate
 
 
 __version__ = "2.1.1"
@@ -722,6 +723,78 @@ def run_stats() -> dict[str, int]:
     )
 
 
+def _maybe_auto_translate_work(
+    archive: Archive,
+    wid: str,
+    record: dict[str, Any],
+    stop: threading.Event,
+) -> None:
+    try:
+        t_settings = archive.translation_settings()
+        if not t_settings.enabled or t_settings.mode != "on_capture":
+            return
+        profile = t_settings.active_profile()
+        if profile is None:
+            return
+        if not t_settings.translate_history_only and "bookmark" not in work_sources(record):
+            return
+        words = record.get("words") or 0
+        if t_settings.max_work_words > 0 and isinstance(words, int) and words > t_settings.max_work_words:
+            log.info("  [%s] 跳过 AI 自动翻译（%d 字超过上限 %d 字）", wid, words, t_settings.max_work_words)
+            return
+        latest = archive.read_latest_article(wid)
+        if not latest:
+            return
+        ver, saved_article, is_fallback = latest
+        if is_fallback or not ver.document_digest:
+            return
+        if t_settings.skip_same_language and ao3_translate.should_skip_language(
+            saved_article, record, t_settings.target_lang,
+        ):
+            return
+        existing = archive.get_translation(ver.document_digest, t_settings.target_lang)
+        if existing and existing.get("status") == "complete":
+            return
+        api_key = archive.decrypted_translation_api_key(profile)
+        provider_info = f"{profile.name} ({profile.model})"
+        existing_body = existing.get("body") if existing else None
+
+        def on_progress(done_ch: int, total_ch: int, partial: dict[str, Any]) -> None:
+            log.info("  [%s] AI 自动翻译进度：%d/%d 章 (%s)", wid, done_ch, total_ch, t_settings.target_lang)
+            archive.save_translation(
+                ver.document_digest,
+                t_settings.target_lang,
+                partial,
+                provider_info=provider_info,
+                status="partial",
+            )
+
+        log.info("  [%s] 开始 AI 自动翻译 → %s (%s)", wid, t_settings.target_lang, profile.model)
+        result = ao3_translate.translate_article(
+            saved_article,
+            ver.metadata,
+            profile=profile,
+            api_key=api_key,
+            target_lang=t_settings.target_lang,
+            existing_body=existing_body,
+            translate_metadata=t_settings.translate_metadata,
+            stop_event=stop,
+            on_progress=on_progress,
+        )
+        archive.save_translation(
+            ver.document_digest,
+            t_settings.target_lang,
+            result,
+            provider_info=provider_info,
+            status="complete",
+        )
+        log.info("  [%s] AI 自动翻译完成并已存储", wid)
+    except InterruptedError:
+        raise
+    except Exception as exc:
+        log.warning("  [%s] AI 自动翻译失败（原文已正常归档）· %s", wid, exc)
+
+
 def _archive_work(
     cfg: Config, client: AO3Client, archive: Archive, works: dict[str, Any],
     blurb: dict[str, Any], stop: threading.Event, stats: dict[str, int], *,
@@ -891,6 +964,8 @@ def _archive_work(
     stats["downloaded"] += 1
     stats["bytes"] += size
     touch_marker(cfg.running_file)
+    if article is not None and not stop.is_set():
+        _maybe_auto_translate_work(archive, wid, record, stop)
     return True
 
 
